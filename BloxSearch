@@ -1,0 +1,2532 @@
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
+
+local BASE_URL = "https://scriptblox.com/api"
+local IMG_BASE = "https://scriptblox.com"
+local FOLDER_NAME = "BloxSearch"
+local HISTORY_FILE = "BloxSearch/search_history.json"
+local ADV_SETTINGS_FILE = "BloxSearch/advanced_search.json"
+
+local VP = workspace.CurrentCamera.ViewportSize
+local SW = VP.X
+local SH = VP.Y
+
+local MAIN_W = math.min(SW - 16, 380)
+local MAIN_H = math.min(SH - 20, 620)
+
+local function safeRead(path)
+	if isfile and isfile(path) then
+		local ok, data = pcall(readfile, path)
+		if ok then return data end
+	end
+	return nil
+end
+
+local function safeWrite(path, content)
+	if writefile then
+		if makefolder and not isfolder(FOLDER_NAME) then makefolder(FOLDER_NAME) end
+		pcall(writefile, path, content)
+	end
+end
+
+local function loadHistory()
+	local raw = safeRead(HISTORY_FILE)
+	if raw then
+		local ok, t = pcall(HttpService.JSONDecode, HttpService, raw)
+		if ok and type(t) == "table" then return t end
+	end
+	return {}
+end
+
+local function saveHistory(history)
+	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, history)
+	if ok then safeWrite(HISTORY_FILE, encoded) end
+end
+
+local function addToHistory(query)
+	local history = loadHistory()
+	for i, v in ipairs(history) do
+		if v == query then table.remove(history, i) break end
+	end
+	table.insert(history, 1, query)
+	while #history > 5 do table.remove(history, #history) end
+	saveHistory(history)
+end
+
+local DEFAULT_ADV = {
+	filterVerified = "None",
+	filterUniversal = "None",
+	filterPatched = "None",
+	filterKey = "None",
+	filterScriptType = "Free",
+	filterGame = "",
+	filterOwner = "",
+	sortBy = "None",
+	sortOrder = "None",
+	strictSearch = false,
+}
+
+local advSettings = {}
+for k, v in pairs(DEFAULT_ADV) do advSettings[k] = v end
+
+local function loadAdvSettings()
+	local raw = safeRead(ADV_SETTINGS_FILE)
+	if raw then
+		local ok, t = pcall(HttpService.JSONDecode, HttpService, raw)
+		if ok and type(t) == "table" then
+			for k, v in pairs(DEFAULT_ADV) do
+				if t[k] ~= nil then advSettings[k] = t[k]
+				else advSettings[k] = v end
+			end
+		end
+	end
+end
+
+local function saveAdvSettings()
+	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, advSettings)
+	if ok then safeWrite(ADV_SETTINGS_FILE, encoded) end
+end
+
+loadAdvSettings()
+
+local function timeAgo(iso)
+	if not iso then return "Unknown" end
+	local y, mo, d, h, mi, s = iso:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
+	if not y then return "Unknown" end
+	local t = os.time({year=tonumber(y),month=tonumber(mo),day=tonumber(d),hour=tonumber(h),min=tonumber(mi),sec=tonumber(s)})
+	local diff = os.time() - t
+	if diff < 60 then return diff.."s ago"
+	elseif diff < 3600 then return math.floor(diff/60).."m ago"
+	elseif diff < 86400 then return math.floor(diff/3600).."h ago"
+	elseif diff < 2592000 then return math.floor(diff/86400).."d ago"
+	else return math.floor(diff/2592000).."mo ago" end
+end
+
+local function httpGet(url)
+	local ok, res = pcall(function() return game:HttpGet(url) end)
+	if ok then return res end
+	return nil
+end
+
+local function buildFetchParams(page, extraParams)
+	local params = "?page="..(page or 1)
+	local ep = extraParams or {}
+	if ep.mode and ep.mode ~= "" then params = params.."&mode="..ep.mode end
+	if ep.verified ~= nil then params = params.."&verified="..ep.verified end
+	if ep.patched ~= nil then params = params.."&patched="..ep.patched end
+	if ep.key ~= nil then params = params.."&key="..ep.key end
+	if ep.universal ~= nil then params = params.."&universal="..ep.universal end
+	if ep.sortBy and ep.sortBy ~= "" then params = params.."&sortBy="..ep.sortBy end
+	if ep.order and ep.order ~= "" then params = params.."&order="..ep.order end
+	return params
+end
+
+local function buildAdvParams()
+	local ep = {}
+	if advSettings.filterScriptType == "Free" then ep.mode = "free"
+	elseif advSettings.filterScriptType == "Paid" then ep.mode = "paid" end
+	local function boolParam(val)
+		if val == "True" then return 1
+		elseif val == "False" then return 0 end
+		return nil
+	end
+	ep.verified = boolParam(advSettings.filterVerified)
+	ep.patched = boolParam(advSettings.filterPatched)
+	ep.key = boolParam(advSettings.filterKey)
+	ep.universal = boolParam(advSettings.filterUniversal)
+	local sortMap = {
+		Views = "views", Likes = "likeCount", Dislikes = "dislikeCount",
+		["Creation date"] = "createdAt", ["Update date"] = "updatedAt",
+		["Match accuracy"] = "matched"
+	}
+	if advSettings.sortBy and advSettings.sortBy ~= "None" and sortMap[advSettings.sortBy] then
+		ep.sortBy = sortMap[advSettings.sortBy]
+	end
+	local orderMap = {Ascending = "asc", Descending = "desc"}
+	if advSettings.sortOrder and advSettings.sortOrder ~= "None" and orderMap[advSettings.sortOrder] then
+		ep.order = orderMap[advSettings.sortOrder]
+	end
+	return ep
+end
+
+local function applyClientFilters(scripts)
+	local filtered = {}
+	local ownerLower = advSettings.filterOwner and advSettings.filterOwner:lower() or ""
+	local gameLower = advSettings.filterGame and advSettings.filterGame:lower() or ""
+	for _, s in ipairs(scripts) do
+		local authorName = (s.owner and s.owner.username) or (s.user and s.user.username) or ""
+		local gameName = (s.game and s.game.name) or ""
+		if ownerLower ~= "" and not authorName:lower():find(ownerLower, 1, true) then
+		elseif gameLower ~= "" and not gameName:lower():find(gameLower, 1, true) then
+		elseif advSettings.filterVerified == "False" and s.verified then
+		elseif advSettings.filterUniversal == "False" and s.isUniversal then
+		elseif advSettings.filterPatched == "False" and s.isPatched then
+		elseif advSettings.filterKey == "False" and s.key then
+		else
+			table.insert(filtered, s)
+		end
+	end
+	local function trueScore(s)
+		local score = 0
+		if advSettings.filterVerified == "True" and s.verified then score = score + 1 end
+		if advSettings.filterUniversal == "True" and s.isUniversal then score = score + 1 end
+		if advSettings.filterPatched == "True" and s.isPatched then score = score + 1 end
+		if advSettings.filterKey == "True" and s.key then score = score + 1 end
+		return score
+	end
+	local hasAnyTrue = advSettings.filterVerified == "True" or advSettings.filterUniversal == "True"
+		or advSettings.filterPatched == "True" or advSettings.filterKey == "True"
+	if hasAnyTrue then
+		table.sort(filtered, function(a, b)
+			return trueScore(a) > trueScore(b)
+		end)
+	end
+	return filtered
+end
+
+local function fetchTrending()
+	local raw = httpGet(BASE_URL.."/script/trending")
+	if not raw then return {} end
+	local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if ok and data and data.result and data.result.scripts then
+		return applyClientFilters(data.result.scripts)
+	end
+	return {}
+end
+
+local function fetchRecent(page)
+	page = page or 1
+	local ep = buildAdvParams()
+	local params = buildFetchParams(page, ep)
+	local raw = httpGet(BASE_URL.."/script/fetch"..params)
+	if not raw then return {}, 1 end
+	local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if ok and data and data.result and data.result.scripts then
+		return applyClientFilters(data.result.scripts), data.result.totalPages or 1
+	end
+	return {}, 1
+end
+
+local function fetchSearch(query, page)
+	page = page or 1
+	local ep = buildAdvParams()
+	local params = "&page="..page
+	if ep.mode and ep.mode ~= "" then params = params.."&mode="..ep.mode end
+	if ep.verified ~= nil then params = params.."&verified="..ep.verified end
+	if ep.patched ~= nil then params = params.."&patched="..ep.patched end
+	if ep.key ~= nil then params = params.."&key="..ep.key end
+	if ep.universal ~= nil then params = params.."&universal="..ep.universal end
+	if ep.sortBy and ep.sortBy ~= "" then params = params.."&sortBy="..ep.sortBy end
+	if ep.order and ep.order ~= "" then params = params.."&order="..ep.order end
+	if advSettings.strictSearch then params = params.."&strict=true" end
+	local raw = httpGet(BASE_URL.."/script/search?q="..HttpService:UrlEncode(query)..params)
+	if not raw then return {}, 1 end
+	local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if ok and data and data.result and data.result.scripts then
+		return applyClientFilters(data.result.scripts), data.result.totalPages or 1
+	end
+	return {}, 1
+end
+
+local function fetchScriptDetail(slug)
+	local raw = httpGet(BASE_URL.."/script/"..slug)
+	if not raw then return nil end
+	local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if ok and data and data.script then return data.script end
+	return nil
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "BloxSearchGui"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 999
+gui.IgnoreGuiInset = true
+pcall(function() gui.Parent = game:GetService("CoreGui") end)
+if not gui.Parent then gui.Parent = player.PlayerGui end
+
+local C = {
+	BG       = Color3.fromRGB(13, 17, 23),
+	PANEL    = Color3.fromRGB(22, 27, 34),
+	CARD     = Color3.fromRGB(30, 36, 46),
+	CARDH    = Color3.fromRGB(40, 48, 60),
+	ACCENT   = Color3.fromRGB(88, 166, 255),
+	ACCENT2  = Color3.fromRGB(56, 139, 253),
+	TEXT     = Color3.fromRGB(230, 237, 243),
+	TEXTSUB  = Color3.fromRGB(139, 148, 158),
+	TEXTDIM  = Color3.fromRGB(88, 96, 105),
+	INPUT    = Color3.fromRGB(22, 27, 34),
+	INPUTB   = Color3.fromRGB(48, 54, 61),
+	CLOSE    = Color3.fromRGB(218, 54, 51),
+	MINI     = Color3.fromRGB(33, 38, 45),
+	EXEC     = Color3.fromRGB(35, 134, 54),
+	COPY     = Color3.fromRGB(56, 139, 253),
+	DOWNLOAD = Color3.fromRGB(187, 128, 9),
+	TABS     = Color3.fromRGB(22, 27, 34),
+	HISTORY  = Color3.fromRGB(22, 27, 34),
+	KEYWD    = Color3.fromRGB(255, 123, 114),
+	STR      = Color3.fromRGB(122, 192, 101),
+	NUM      = Color3.fromRGB(121, 192, 255),
+	CMT      = Color3.fromRGB(110, 118, 129),
+	LIKE     = Color3.fromRGB(63, 185, 80),
+	DISLIKE  = Color3.fromRGB(218, 54, 51),
+	BORDER   = Color3.fromRGB(48, 54, 61),
+	TAG_KEY  = Color3.fromRGB(220, 160, 30),
+	TAG_PAID = Color3.fromRGB(45, 185, 95),
+	TAG_PATCH= Color3.fromRGB(218, 54, 51),
+	TAG_VER  = Color3.fromRGB(56, 139, 253),
+	PLAYGAME = Color3.fromRGB(35, 134, 54),
+	COPYGAME = Color3.fromRGB(80, 90, 110),
+	DISCORD  = Color3.fromRGB(88, 101, 242),
+	KEYLINK  = Color3.fromRGB(187, 128, 9),
+	COPYLINK = Color3.fromRGB(56, 100, 180),
+	TRASH    = Color3.fromRGB(180, 45, 45),
+	MODAL_BG = Color3.fromRGB(18, 22, 30),
+	MODAL_PANEL = Color3.fromRGB(26, 32, 42),
+	TOGGLE_ON = Color3.fromRGB(35, 134, 54),
+	TOGGLE_OFF = Color3.fromRGB(60, 66, 80),
+	CTX_BG   = Color3.fromRGB(28, 34, 44),
+	CTX_HOVER = Color3.fromRGB(40, 50, 65),
+	HL_LOADSTRING = Color3.fromRGB(255, 210, 50),
+	HL_GAME  = Color3.fromRGB(175, 90, 255),
+	CHANGELOG_BG = Color3.fromRGB(18, 22, 30),
+}
+
+local function corner(r, p)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = p
+	return c
+end
+
+local function pad(t, b, l, r, p)
+	local u = Instance.new("UIPadding")
+	u.PaddingTop = UDim.new(0, t)
+	u.PaddingBottom = UDim.new(0, b)
+	u.PaddingLeft = UDim.new(0, l)
+	u.PaddingRight = UDim.new(0, r)
+	u.Parent = p
+	return u
+end
+
+local function stroke(c2, th, p)
+	local s = Instance.new("UIStroke")
+	s.Color = c2
+	s.Thickness = th
+	s.Parent = p
+	return s
+end
+
+local function makeLabel(txt, size, color, font, parent, wrap)
+	local l = Instance.new("TextLabel")
+	l.Text = txt
+	l.TextSize = size
+	l.TextColor3 = color
+	l.Font = font or Enum.Font.GothamBold
+	l.BackgroundTransparency = 1
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.TextWrapped = wrap or false
+	l.Parent = parent
+	return l
+end
+
+local function ripple(btn, color)
+	local rip = Instance.new("Frame")
+	rip.Size = UDim2.new(0, 0, 0, 0)
+	rip.Position = UDim2.new(0.5, 0, 0.5, 0)
+	rip.AnchorPoint = Vector2.new(0.5, 0.5)
+	rip.BackgroundColor3 = color or Color3.new(1, 1, 1)
+	rip.BackgroundTransparency = 0.7
+	rip.ZIndex = btn.ZIndex + 5
+	rip.Parent = btn
+	corner(100, rip)
+	local sz = math.max(btn.AbsoluteSize.X, btn.AbsoluteSize.Y) * 2
+	TweenService:Create(rip, TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = UDim2.new(0, sz, 0, sz),
+		BackgroundTransparency = 1
+	}):Play()
+	game:GetService("Debris"):AddItem(rip, 0.5)
+end
+
+local function makeButton(txt, bg, tc, parent, cr)
+	local b = Instance.new("TextButton")
+	b.Text = txt
+	b.BackgroundColor3 = bg
+	b.TextColor3 = tc
+	b.Font = Enum.Font.GothamSemibold
+	b.TextSize = 12
+	b.AutoButtonColor = false
+	b.ClipsDescendants = true
+	b.Parent = parent
+	corner(cr or 8, b)
+	b.MouseButton1Click:Connect(function() ripple(b, Color3.new(1, 1, 1)) end)
+	b.MouseEnter:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.18), {BackgroundColor3 = bg:Lerp(Color3.new(1, 1, 1), 0.12)}):Play()
+	end)
+	b.MouseLeave:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.18), {BackgroundColor3 = bg}):Play()
+	end)
+	return b
+end
+
+local function makeDraggable(frame, handle)
+	local dragging, dragInput, startPos, startFramePos = false, nil, nil, nil
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			startPos = input.Position
+			startFramePos = frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	handle.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if input == dragInput and dragging then
+			local delta = input.Position - startPos
+			local newX = startFramePos.X.Offset + delta.X
+			local newY = startFramePos.Y.Offset + delta.Y
+			newX = math.clamp(newX, 0, SW - frame.AbsoluteSize.X)
+			newY = math.clamp(newY, 0, SH - frame.AbsoluteSize.Y)
+			frame.Position = UDim2.new(0, newX, 0, newY)
+		end
+	end)
+end
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, MAIN_W, 0, MAIN_H)
+mainFrame.Position = UDim2.new(0.5, -MAIN_W/2, 0.5, -MAIN_H/2)
+mainFrame.BackgroundColor3 = C.BG
+mainFrame.BorderSizePixel = 0
+mainFrame.ClipsDescendants = true
+mainFrame.Parent = gui
+corner(14, mainFrame)
+stroke(C.BORDER, 1, mainFrame)
+
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.Size = UDim2.new(1, 0, 0, 46)
+titleBar.BackgroundColor3 = C.PANEL
+titleBar.BorderSizePixel = 0
+titleBar.ZIndex = 5
+titleBar.Parent = mainFrame
+corner(14, titleBar)
+
+local titleBarFill = Instance.new("Frame")
+titleBarFill.Size = UDim2.new(1, 0, 0, 14)
+titleBarFill.Position = UDim2.new(0, 0, 1, -14)
+titleBarFill.BackgroundColor3 = C.PANEL
+titleBarFill.BorderSizePixel = 0
+titleBarFill.ZIndex = 4
+titleBarFill.Parent = titleBar
+
+local titleBarBorder = Instance.new("Frame")
+titleBarBorder.Size = UDim2.new(1, 0, 0, 1)
+titleBarBorder.Position = UDim2.new(0, 0, 1, -1)
+titleBarBorder.BackgroundColor3 = C.BORDER
+titleBarBorder.BorderSizePixel = 0
+titleBarBorder.ZIndex = 5
+titleBarBorder.Parent = titleBar
+
+local dot1 = Instance.new("Frame")
+dot1.Size = UDim2.new(0, 10, 0, 10)
+dot1.Position = UDim2.new(0, 12, 0.5, -5)
+dot1.BackgroundColor3 = Color3.fromRGB(218, 54, 51)
+dot1.BorderSizePixel = 0; dot1.ZIndex = 6; dot1.Parent = titleBar; corner(5, dot1)
+
+local dot2 = Instance.new("Frame")
+dot2.Size = UDim2.new(0, 10, 0, 10)
+dot2.Position = UDim2.new(0, 28, 0.5, -5)
+dot2.BackgroundColor3 = Color3.fromRGB(187, 128, 9)
+dot2.BorderSizePixel = 0; dot2.ZIndex = 6; dot2.Parent = titleBar; corner(5, dot2)
+
+local dot3 = Instance.new("Frame")
+dot3.Size = UDim2.new(0, 10, 0, 10)
+dot3.Position = UDim2.new(0, 44, 0.5, -5)
+dot3.BackgroundColor3 = Color3.fromRGB(35, 134, 54)
+dot3.BorderSizePixel = 0; dot3.ZIndex = 6; dot3.Parent = titleBar; corner(5, dot3)
+
+local titleLbl = makeLabel("BloxSearch", 14, C.TEXT, Enum.Font.GothamBold, titleBar)
+titleLbl.Size = UDim2.new(1, -160, 1, 0)
+titleLbl.Position = UDim2.new(0, 64, 0, 0)
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.ZIndex = 6
+
+local miniBtn = makeButton("—", C.CARD, C.TEXTSUB, titleBar, 6)
+miniBtn.Size = UDim2.new(0, 28, 0, 26)
+miniBtn.Position = UDim2.new(1, -62, 0.5, -13)
+miniBtn.ZIndex = 7; miniBtn.TextSize = 13
+
+local closeBtn = makeButton("X", C.CLOSE, C.TEXT, titleBar, 6)
+closeBtn.Size = UDim2.new(0, 28, 0, 26)
+closeBtn.Position = UDim2.new(1, -30, 0.5, -13)
+closeBtn.ZIndex = 7; closeBtn.TextSize = 11
+
+makeDraggable(mainFrame, titleBar)
+
+local TAB_NAMES = {"🔥 Trending", "🕐 Recent", "⬇️ Downloads"}
+local tabButtons = {}
+local tabLines = {}
+local currentTab = "🔥 Trending"
+
+local tabsBar = Instance.new("Frame")
+tabsBar.Name = "TabsBar"
+tabsBar.Size = UDim2.new(1, 0, 0, 40)
+tabsBar.Position = UDim2.new(0, 0, 0, 46)
+tabsBar.BackgroundColor3 = C.PANEL
+tabsBar.BorderSizePixel = 0
+tabsBar.ZIndex = 5
+tabsBar.Parent = mainFrame
+
+local tabsBarBorder = Instance.new("Frame")
+tabsBarBorder.Size = UDim2.new(1, 0, 0, 1)
+tabsBarBorder.Position = UDim2.new(0, 0, 1, -1)
+tabsBarBorder.BackgroundColor3 = C.BORDER
+tabsBarBorder.BorderSizePixel = 0
+tabsBarBorder.ZIndex = 6
+tabsBarBorder.Parent = tabsBar
+
+local tabW = math.floor(MAIN_W / #TAB_NAMES)
+for i, name in ipairs(TAB_NAMES) do
+	local tb = Instance.new("TextButton")
+	tb.Text = name
+	tb.Font = Enum.Font.GothamSemibold
+	tb.TextSize = 11
+	tb.TextColor3 = C.TEXTSUB
+	tb.BackgroundTransparency = 1
+	tb.AutoButtonColor = false
+	tb.Size = UDim2.new(0, tabW, 1, -1)
+	tb.Position = UDim2.new(0, (i - 1) * tabW, 0, 0)
+	tb.ZIndex = 7
+	tb.ClipsDescendants = false
+	tb.Parent = tabsBar
+	tabButtons[name] = tb
+
+	local tl = Instance.new("Frame")
+	tl.Name = "TabLine"
+	tl.Size = UDim2.new(0, 0, 0, 2)
+	tl.Position = UDim2.new(0.5, 0, 1, -2)
+	tl.AnchorPoint = Vector2.new(0.5, 0)
+	tl.BackgroundColor3 = C.ACCENT
+	tl.BorderSizePixel = 0
+	tl.ZIndex = 8
+	tl.Parent = tb
+	corner(2, tl)
+	tabLines[name] = tl
+end
+
+local searchContainer = Instance.new("Frame")
+searchContainer.Size = UDim2.new(1, -16, 0, 34)
+searchContainer.Position = UDim2.new(0, 8, 0, 94)
+searchContainer.BackgroundColor3 = C.INPUT
+searchContainer.BorderSizePixel = 0
+searchContainer.ZIndex = 4
+searchContainer.Parent = mainFrame
+corner(8, searchContainer)
+stroke(C.INPUTB, 1, searchContainer)
+
+local searchIcon = makeLabel("🔍", 13, C.TEXTDIM, Enum.Font.Gotham, searchContainer)
+searchIcon.Size = UDim2.new(0, 30, 1, 0)
+searchIcon.Position = UDim2.new(0, 2, 0, 0)
+searchIcon.TextXAlignment = Enum.TextXAlignment.Center
+searchIcon.ZIndex = 5
+
+local searchBox = Instance.new("TextBox")
+searchBox.PlaceholderText = "Search scripts..."
+searchBox.Text = ""
+searchBox.Font = Enum.Font.Gotham
+searchBox.TextSize = 13
+searchBox.TextColor3 = C.TEXT
+searchBox.PlaceholderColor3 = C.TEXTDIM
+searchBox.BackgroundTransparency = 1
+searchBox.Size = UDim2.new(1, -68, 1, 0)
+searchBox.Position = UDim2.new(0, 30, 0, 0)
+searchBox.ClearTextOnFocus = false
+searchBox.ZIndex = 5
+searchBox.Parent = searchContainer
+
+local settingsBtn = Instance.new("TextButton")
+settingsBtn.Text = "⚙️"
+settingsBtn.Font = Enum.Font.GothamBold
+settingsBtn.TextSize = 14
+settingsBtn.BackgroundTransparency = 1
+settingsBtn.TextColor3 = C.TEXTSUB
+settingsBtn.Size = UDim2.new(0, 30, 1, 0)
+settingsBtn.Position = UDim2.new(1, -32, 0, 0)
+settingsBtn.AutoButtonColor = false
+settingsBtn.ZIndex = 6
+settingsBtn.Parent = searchContainer
+
+settingsBtn.MouseEnter:Connect(function()
+	TweenService:Create(settingsBtn, TweenInfo.new(0.15), {TextColor3 = C.ACCENT}):Play()
+end)
+settingsBtn.MouseLeave:Connect(function()
+	TweenService:Create(settingsBtn, TweenInfo.new(0.15), {TextColor3 = C.TEXTSUB}):Play()
+end)
+
+local historyDropdown = Instance.new("Frame")
+historyDropdown.Name = "HistoryDropdown"
+historyDropdown.Size = UDim2.new(1, -16, 0, 0)
+historyDropdown.Position = UDim2.new(0, 8, 0, 132)
+historyDropdown.BackgroundColor3 = C.PANEL
+historyDropdown.BorderSizePixel = 0
+historyDropdown.ClipsDescendants = true
+historyDropdown.ZIndex = 20
+historyDropdown.Visible = false
+historyDropdown.Parent = mainFrame
+corner(8, historyDropdown)
+stroke(C.BORDER, 1, historyDropdown)
+
+local historyLayout = Instance.new("UIListLayout")
+historyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+historyLayout.Padding = UDim.new(0, 0)
+historyLayout.Parent = historyDropdown
+pad(4, 4, 4, 4, historyDropdown)
+
+local bodyFrame = Instance.new("Frame")
+bodyFrame.Name = "Body"
+bodyFrame.Size = UDim2.new(1, 0, 1, -136)
+bodyFrame.Position = UDim2.new(0, 0, 0, 136)
+bodyFrame.BackgroundTransparency = 1
+bodyFrame.BorderSizePixel = 0
+bodyFrame.ZIndex = 2
+bodyFrame.Parent = mainFrame
+
+local scrollFrame = Instance.new("ScrollingFrame")
+scrollFrame.Name = "ScriptGrid"
+scrollFrame.Size = UDim2.new(1, 0, 1, 0)
+scrollFrame.Position = UDim2.new(0, 0, 0, 0)
+scrollFrame.BackgroundTransparency = 1
+scrollFrame.BorderSizePixel = 0
+scrollFrame.ScrollBarThickness = 3
+scrollFrame.ScrollBarImageColor3 = C.ACCENT2
+scrollFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+scrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scrollFrame.ZIndex = 2
+scrollFrame.Parent = bodyFrame
+
+local CARD_W = math.floor((MAIN_W - 24) / 2 - 4)
+local CARD_H = math.floor(CARD_W * 1.3)
+
+local gridLayout = Instance.new("UIGridLayout")
+gridLayout.CellSize = UDim2.new(0, CARD_W, 0, CARD_H)
+gridLayout.CellPadding = UDim2.new(0, 6, 0, 6)
+gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+gridLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+gridLayout.Parent = scrollFrame
+pad(6, 6, 4, 4, scrollFrame)
+
+local loadingFrame = Instance.new("Frame")
+loadingFrame.Size = UDim2.new(1, 0, 0, 60)
+loadingFrame.Position = UDim2.new(0, 0, 0, 20)
+loadingFrame.BackgroundTransparency = 1
+loadingFrame.ZIndex = 3
+loadingFrame.Visible = false
+loadingFrame.Parent = bodyFrame
+
+local loadingLabel = makeLabel("Loading...", 13, C.TEXTSUB, Enum.Font.Gotham, loadingFrame)
+loadingLabel.Size = UDim2.new(1, 0, 0, 24)
+loadingLabel.Position = UDim2.new(0, 0, 0, 10)
+loadingLabel.TextXAlignment = Enum.TextXAlignment.Center
+loadingLabel.ZIndex = 3
+
+local loadingDots = {"", ".", "..", "..."}
+local loadingIdx = 1
+local loadingConn
+
+local function startLoading()
+	loadingFrame.Visible = true
+	loadingConn = RunService.Heartbeat:Connect(function()
+		loadingIdx = (loadingIdx % 4) + 1
+		loadingLabel.Text = "Loading" .. loadingDots[loadingIdx]
+	end)
+end
+
+local function stopLoading()
+	if loadingConn then loadingConn:Disconnect() loadingConn = nil end
+	loadingFrame.Visible = false
+end
+
+local detailPanel = Instance.new("Frame")
+detailPanel.Name = "DetailPanel"
+detailPanel.Size = UDim2.new(1, 0, 1, 0)
+detailPanel.Position = UDim2.new(1, 0, 0, 0)
+detailPanel.BackgroundColor3 = C.BG
+detailPanel.BorderSizePixel = 0
+detailPanel.ClipsDescendants = true
+detailPanel.ZIndex = 10
+detailPanel.Parent = mainFrame
+corner(14, detailPanel)
+stroke(C.BORDER, 1, detailPanel)
+
+local detailScroll = Instance.new("ScrollingFrame")
+detailScroll.Size = UDim2.new(1, 0, 1, -46)
+detailScroll.Position = UDim2.new(0, 0, 0, 46)
+detailScroll.BackgroundTransparency = 1
+detailScroll.BorderSizePixel = 0
+detailScroll.ScrollBarThickness = 3
+detailScroll.ScrollBarImageColor3 = C.ACCENT2
+detailScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+detailScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+detailScroll.ZIndex = 10
+detailScroll.Parent = detailPanel
+
+local detailListLayout = Instance.new("UIListLayout")
+detailListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+detailListLayout.Padding = UDim.new(0, 6)
+detailListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+detailListLayout.Parent = detailScroll
+pad(8, 16, 8, 8, detailScroll)
+
+local detailTopBar = Instance.new("Frame")
+detailTopBar.Size = UDim2.new(1, 0, 0, 46)
+detailTopBar.BackgroundColor3 = C.PANEL
+detailTopBar.BorderSizePixel = 0
+detailTopBar.ZIndex = 11
+detailTopBar.Parent = detailPanel
+corner(14, detailTopBar)
+
+local detailTopFill = Instance.new("Frame")
+detailTopFill.Size = UDim2.new(1, 0, 0, 14)
+detailTopFill.Position = UDim2.new(0, 0, 1, -14)
+detailTopFill.BackgroundColor3 = C.PANEL
+detailTopFill.BorderSizePixel = 0
+detailTopFill.ZIndex = 10
+detailTopFill.Parent = detailTopBar
+
+local detailBorderLine = Instance.new("Frame")
+detailBorderLine.Size = UDim2.new(1, 0, 0, 1)
+detailBorderLine.Position = UDim2.new(0, 0, 1, -1)
+detailBorderLine.BackgroundColor3 = C.BORDER
+detailBorderLine.BorderSizePixel = 0
+detailBorderLine.ZIndex = 12
+detailBorderLine.Parent = detailTopBar
+
+local backBtn = makeButton("← Back", C.CARD, C.ACCENT, detailTopBar, 7)
+backBtn.Size = UDim2.new(0, 72, 0, 28)
+backBtn.Position = UDim2.new(0, 8, 0.5, -14)
+backBtn.ZIndex = 12; backBtn.TextSize = 12
+
+local detailTitleLbl = makeLabel("", 12, C.TEXT, Enum.Font.GothamBold, detailTopBar)
+detailTitleLbl.Size = UDim2.new(1, -92, 1, 0)
+detailTitleLbl.Position = UDim2.new(0, 86, 0, 0)
+detailTitleLbl.TextWrapped = true
+detailTitleLbl.ZIndex = 12
+detailTitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local detailPanelOpen = false
+local currentDetailSlug = nil
+
+local function openDetailPanel()
+	detailPanelOpen = true
+	detailPanel.Position = UDim2.new(1, 0, 0, 0)
+	TweenService:Create(detailPanel, TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+		Position = UDim2.new(0, 0, 0, 0)
+	}):Play()
+end
+
+local function closeDetailPanel()
+	detailPanelOpen = false
+	currentDetailSlug = nil
+	TweenService:Create(detailPanel, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
+		Position = UDim2.new(1, 0, 0, 0)
+	}):Play()
+end
+
+backBtn.MouseButton1Click:Connect(closeDetailPanel)
+
+local function clearDetail()
+	for _, c in ipairs(detailScroll:GetChildren()) do
+		if c:IsA("Frame") or c:IsA("TextLabel") or c:IsA("ImageLabel") or c:IsA("TextBox") or c:IsA("TextButton") then
+			c:Destroy()
+		end
+	end
+end
+
+local LUAU_KEYWORDS = {
+	["and"]=true,["break"]=true,["do"]=true,["else"]=true,["elseif"]=true,
+	["end"]=true,["false"]=true,["for"]=true,["function"]=true,["if"]=true,
+	["in"]=true,["local"]=true,["nil"]=true,["not"]=true,["or"]=true,
+	["repeat"]=true,["return"]=true,["then"]=true,["true"]=true,["until"]=true,
+	["while"]=true,["continue"]=true,["type"]=true,["export"]=true,
+	["workspace"]=true,["script"]=true,["print"]=true,
+	["warn"]=true,["error"]=true,["wait"]=true,["task"]=true,["pcall"]=true,
+	["xpcall"]=true,["pairs"]=true,["ipairs"]=true,["next"]=true,
+	["tostring"]=true,["tonumber"]=true,["typeof"]=true,["math"]=true,
+	["string"]=true,["table"]=true,["Instance"]=true,["Vector3"]=true,
+	["Vector2"]=true,["UDim2"]=true,["CFrame"]=true,["Color3"]=true,
+	["Enum"]=true,["Players"]=true,
+}
+
+local SPECIAL_HL = {
+	["loadstring"] = true,
+	["game"] = true,
+}
+
+local function colorHex(c3)
+	return string.format("%02x%02x%02x", math.floor(c3.R*255), math.floor(c3.G*255), math.floor(c3.B*255))
+end
+
+local function syntaxHighlight(code)
+	if #code > 3000 then return code end
+	local lines = {}
+	for line in (code.."\n"):gmatch("([^\n]*)\n") do
+		local result = ""
+		local i = 1
+		local len = #line
+		while i <= len do
+			local ch = line:sub(i, i)
+			if ch == "-" and line:sub(i, i+1) == "--" then
+				local comment = line:sub(i)
+				result = result..'<font color="#'..colorHex(C.CMT)..'">'..comment:gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;")..'</font>'
+				break
+			elseif ch == '"' or ch == "'" then
+				local q = ch
+				local j = i + 1
+				while j <= len do
+					if line:sub(j, j) == q and line:sub(j-1, j-1) ~= "\\" then break end
+					j = j + 1
+				end
+				local s = line:sub(i, j)
+				result = result..'<font color="#'..colorHex(C.STR)..'">'..s:gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;")..'</font>'
+				i = j + 1
+			elseif ch:match("%d") or (ch == "." and line:sub(i+1, i+1):match("%d")) then
+				local j = i
+				while j <= len and line:sub(j, j):match("[%d%.eExX_]") do j = j + 1 end
+				local num = line:sub(i, j-1)
+				result = result..'<font color="#'..colorHex(C.NUM)..'">'..num..'</font>'
+				i = j
+			elseif ch:match("[%a_]") then
+				local j = i
+				while j <= len and line:sub(j, j):match("[%w_]") do j = j + 1 end
+				local word = line:sub(i, j-1)
+				if word == "loadstring" then
+					result = result..'<font color="#'..colorHex(C.HL_LOADSTRING)..'">'..word..'</font>'
+				elseif word == "game" then
+					result = result..'<font color="#'..colorHex(C.HL_GAME)..'">'..word..'</font>'
+				elseif LUAU_KEYWORDS[word] then
+					result = result..'<font color="#'..colorHex(C.KEYWD)..'">'..word..'</font>'
+				else
+					result = result..word
+				end
+				i = j
+			else
+				result = result..ch:gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;")
+				i = i + 1
+			end
+		end
+		table.insert(lines, result)
+	end
+	return table.concat(lines, "\n")
+end
+
+local imageCounter = 0
+local function loadImageToLabel(imgLabel, imgUrl, fallFrame)
+	if not imgUrl or imgUrl == "" then return end
+	task.spawn(function()
+		local fullUrl = imgUrl:sub(1, 4) == "http" and imgUrl or (IMG_BASE..imgUrl)
+		local ok, imgData = pcall(function() return game:HttpGet(fullUrl) end)
+		if not ok or not imgData then return end
+		imageCounter = imageCounter + 1
+		local cachePath = FOLDER_NAME.."/img_cache_"..imageCounter..".png"
+		local writeOk = pcall(function() writefile(cachePath, imgData) end)
+		if not writeOk then return end
+		local assetOk, assetId = pcall(function() return getcustomasset(cachePath) end)
+		if assetOk and assetId and assetId ~= "" then
+			imgLabel.Image = assetId
+			TweenService:Create(imgLabel, TweenInfo.new(0.3), {ImageTransparency = 0}):Play()
+			if fallFrame and fallFrame.Visible ~= nil then
+				fallFrame.Visible = false
+			end
+		end
+	end)
+end
+
+local function addTagsToCard(imgFrame, scriptData, zBase)
+	local tags = {}
+	if scriptData.isPatched then table.insert(tags, {text = "Patched", color = C.TAG_PATCH}) end
+	if scriptData.key then table.insert(tags, {text = "Key", color = C.TAG_KEY}) end
+	if scriptData.scriptType == "paid" then table.insert(tags, {text = "Paid", color = C.TAG_PAID}) end
+	if scriptData.verified then table.insert(tags, {text = "Verified", color = C.TAG_VER}) end
+	if #tags == 0 then return end
+
+	local tagRow = Instance.new("Frame")
+	tagRow.Size = UDim2.new(1, -6, 0, 16)
+	tagRow.Position = UDim2.new(0, 3, 1, -20)
+	tagRow.BackgroundTransparency = 1
+	tagRow.ZIndex = (zBase or 5) + 2
+	tagRow.Parent = imgFrame
+
+	local tagList = Instance.new("UIListLayout")
+	tagList.FillDirection = Enum.FillDirection.Horizontal
+	tagList.Padding = UDim.new(0, 3)
+	tagList.VerticalAlignment = Enum.VerticalAlignment.Center
+	tagList.Parent = tagRow
+
+	for _, tag in ipairs(tags) do
+		local tagBg = Instance.new("Frame")
+		tagBg.Size = UDim2.new(0, 0, 1, 0)
+		tagBg.AutomaticSize = Enum.AutomaticSize.X
+		tagBg.BackgroundColor3 = tag.color
+		tagBg.BackgroundTransparency = 0.15
+		tagBg.BorderSizePixel = 0
+		tagBg.ZIndex = (zBase or 5) + 3
+		tagBg.Parent = tagRow
+		corner(4, tagBg)
+		pad(0, 0, 3, 3, tagBg)
+		local tagLbl = Instance.new("TextLabel")
+		tagLbl.Text = tag.text
+		tagLbl.Font = Enum.Font.GothamBold
+		tagLbl.TextSize = 8
+		tagLbl.TextColor3 = Color3.new(1, 1, 1)
+		tagLbl.BackgroundTransparency = 1
+		tagLbl.Size = UDim2.new(0, 0, 1, 0)
+		tagLbl.AutomaticSize = Enum.AutomaticSize.X
+		tagLbl.TextXAlignment = Enum.TextXAlignment.Center
+		tagLbl.ZIndex = (zBase or 5) + 4
+		tagLbl.Parent = tagBg
+	end
+end
+
+local changelogWindow = nil
+local function openChangelog(scriptData)
+	if changelogWindow then changelogWindow:Destroy() changelogWindow = nil end
+
+	local clW = math.min(MAIN_W - 20, 340)
+	local clH = math.min(MAIN_H - 60, 380)
+
+	local clFrame = Instance.new("Frame")
+	clFrame.Name = "ChangelogWindow"
+	clFrame.Size = UDim2.new(0, clW, 0, clH)
+	clFrame.Position = UDim2.new(0.5, -clW/2, 0.5, -clH/2)
+	clFrame.BackgroundColor3 = C.CHANGELOG_BG
+	clFrame.BorderSizePixel = 0
+	clFrame.ClipsDescendants = true
+	clFrame.ZIndex = 60
+	clFrame.Parent = gui
+	corner(12, clFrame)
+	stroke(C.BORDER, 1.5, clFrame)
+	changelogWindow = clFrame
+
+	local clTopBar = Instance.new("Frame")
+	clTopBar.Size = UDim2.new(1, 0, 0, 40)
+	clTopBar.BackgroundColor3 = C.PANEL
+	clTopBar.BorderSizePixel = 0
+	clTopBar.ZIndex = 61
+	clTopBar.Parent = clFrame
+	corner(12, clTopBar)
+
+	local clTopFill = Instance.new("Frame")
+	clTopFill.Size = UDim2.new(1, 0, 0, 12)
+	clTopFill.Position = UDim2.new(0, 0, 1, -12)
+	clTopFill.BackgroundColor3 = C.PANEL
+	clTopFill.BorderSizePixel = 0
+	clTopFill.ZIndex = 60
+	clTopFill.Parent = clTopBar
+
+	local clTitleLbl = makeLabel("📋 Changelog", 13, C.TEXT, Enum.Font.GothamBold, clTopBar)
+	clTitleLbl.Size = UDim2.new(1, -50, 1, 0)
+	clTitleLbl.Position = UDim2.new(0, 12, 0, 0)
+	clTitleLbl.ZIndex = 62
+
+	local clCloseBtn = makeButton("X", C.CLOSE, C.TEXT, clTopBar, 6)
+	clCloseBtn.Size = UDim2.new(0, 26, 0, 24)
+	clCloseBtn.Position = UDim2.new(1, -32, 0.5, -12)
+	clCloseBtn.ZIndex = 62; clCloseBtn.TextSize = 10
+	clCloseBtn.MouseButton1Click:Connect(function()
+		clFrame:Destroy()
+		changelogWindow = nil
+	end)
+
+	makeDraggable(clFrame, clTopBar)
+
+	local clScroll = Instance.new("ScrollingFrame")
+	clScroll.Size = UDim2.new(1, 0, 1, -44)
+	clScroll.Position = UDim2.new(0, 0, 0, 44)
+	clScroll.BackgroundTransparency = 1
+	clScroll.BorderSizePixel = 0
+	clScroll.ScrollBarThickness = 3
+	clScroll.ScrollBarImageColor3 = C.ACCENT2
+	clScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	clScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	clScroll.ZIndex = 61
+	clScroll.Parent = clFrame
+
+	local clList = Instance.new("UIListLayout")
+	clList.SortOrder = Enum.SortOrder.LayoutOrder
+	clList.Padding = UDim.new(0, 8)
+	clList.Parent = clScroll
+	pad(10, 12, 10, 10, clScroll)
+
+	local versions = {}
+	if scriptData.createdAt then
+		table.insert(versions, {label = "Create Script", time = scriptData.createdAt})
+	end
+	if scriptData.updatedAt and scriptData.updatedAt ~= scriptData.createdAt then
+		table.insert(versions, {label = "Update Script", time = scriptData.updatedAt})
+	end
+
+	if #versions == 0 then
+		local noVLbl = makeLabel("No version history available.", 12, C.TEXTSUB, Enum.Font.Gotham, clScroll)
+		noVLbl.Size = UDim2.new(1, 0, 0, 30)
+		noVLbl.TextXAlignment = Enum.TextXAlignment.Center
+		noVLbl.LayoutOrder = 1
+		return
+	end
+
+	for vi, ver in ipairs(versions) do
+		local isCurrent = (vi == #versions)
+
+		local vCard = Instance.new("Frame")
+		vCard.Size = UDim2.new(1, 0, 0, 0)
+		vCard.AutomaticSize = Enum.AutomaticSize.Y
+		vCard.BackgroundColor3 = C.CARD
+		vCard.BorderSizePixel = 0
+		vCard.LayoutOrder = vi
+		vCard.Parent = clScroll
+		corner(8, vCard)
+		if isCurrent then stroke(C.ACCENT, 1, vCard) else stroke(C.BORDER, 1, vCard) end
+
+		local vList = Instance.new("UIListLayout")
+		vList.SortOrder = Enum.SortOrder.LayoutOrder
+		vList.Padding = UDim.new(0, 2)
+		vList.Parent = vCard
+		pad(8, 8, 10, 10, vCard)
+
+		local vHeaderRow = Instance.new("Frame")
+		vHeaderRow.Size = UDim2.new(1, 0, 0, 18)
+		vHeaderRow.BackgroundTransparency = 1
+		vHeaderRow.LayoutOrder = 1
+		vHeaderRow.Parent = vCard
+
+		local vHeaderList = Instance.new("UIListLayout")
+		vHeaderList.FillDirection = Enum.FillDirection.Horizontal
+		vHeaderList.Padding = UDim.new(0, 6)
+		vHeaderList.VerticalAlignment = Enum.VerticalAlignment.Center
+		vHeaderList.Parent = vHeaderRow
+
+		local vNumLbl = makeLabel("Version "..vi, 12, C.ACCENT, Enum.Font.GothamBold, vHeaderRow)
+		vNumLbl.Size = UDim2.new(0, 70, 1, 0)
+		vNumLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+		local vTimeLbl = makeLabel(timeAgo(ver.time), 10, C.TEXTDIM, Enum.Font.Gotham, vHeaderRow)
+		vTimeLbl.Size = UDim2.new(1, -80, 1, 0)
+		vTimeLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+		local vLabelRow = Instance.new("Frame")
+		vLabelRow.Size = UDim2.new(1, 0, 0, 0)
+		vLabelRow.AutomaticSize = Enum.AutomaticSize.Y
+		vLabelRow.BackgroundTransparency = 1
+		vLabelRow.LayoutOrder = 2
+		vLabelRow.Parent = vCard
+
+		local vRowList = Instance.new("UIListLayout")
+		vRowList.FillDirection = Enum.FillDirection.Horizontal
+		vRowList.Padding = UDim.new(0, 6)
+		vRowList.VerticalAlignment = Enum.VerticalAlignment.Center
+		vRowList.Parent = vLabelRow
+
+		local vActionLbl = makeLabel(ver.label, 12, C.TEXT, Enum.Font.Gotham, vLabelRow)
+		vActionLbl.Size = UDim2.new(0, 0, 0, 18)
+		vActionLbl.AutomaticSize = Enum.AutomaticSize.X
+		vActionLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+		if isCurrent then
+			local curBadge = Instance.new("Frame")
+			curBadge.Size = UDim2.new(0, 0, 0, 16)
+			curBadge.AutomaticSize = Enum.AutomaticSize.X
+			curBadge.BackgroundColor3 = C.ACCENT
+			curBadge.BackgroundTransparency = 0.15
+			curBadge.BorderSizePixel = 0
+			curBadge.Parent = vLabelRow
+			corner(4, curBadge)
+			pad(0, 0, 4, 4, curBadge)
+
+			local curLbl = Instance.new("TextLabel")
+			curLbl.Text = "Current"
+			curLbl.Font = Enum.Font.GothamBold
+			curLbl.TextSize = 9
+			curLbl.TextColor3 = C.ACCENT
+			curLbl.BackgroundTransparency = 1
+			curLbl.Size = UDim2.new(0, 0, 1, 0)
+			curLbl.AutomaticSize = Enum.AutomaticSize.X
+			curLbl.TextXAlignment = Enum.TextXAlignment.Center
+			curLbl.Parent = curBadge
+		end
+	end
+
+	clFrame.Size = UDim2.new(0, 0, 0, 0)
+	clFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+	TweenService:Create(clFrame, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Size = UDim2.new(0, clW, 0, clH),
+		Position = UDim2.new(0.5, -clW/2, 0.5, -clH/2)
+	}):Play()
+end
+
+local function populateDetail(scriptData)
+	clearDetail()
+	detailTitleLbl.Text = scriptData.title or "Script"
+	local order = 1
+
+	local imgWrap = Instance.new("Frame")
+	imgWrap.Size = UDim2.new(1, 0, 0, 150)
+	imgWrap.BackgroundColor3 = Color3.fromRGB(22, 28, 38)
+	imgWrap.BorderSizePixel = 0
+	imgWrap.ClipsDescendants = true
+	imgWrap.ZIndex = 10
+	imgWrap.LayoutOrder = order; order = order + 1
+	imgWrap.Parent = detailScroll
+	corner(10, imgWrap)
+	stroke(C.BORDER, 1, imgWrap)
+
+	local fallLbl2 = makeLabel("📃", 30, C.TEXTSUB, Enum.Font.GothamBold, imgWrap)
+	fallLbl2.Size = UDim2.new(1, 0, 1, 0)
+	fallLbl2.TextXAlignment = Enum.TextXAlignment.Center
+	fallLbl2.TextYAlignment = Enum.TextYAlignment.Center
+	fallLbl2.ZIndex = 10
+
+	local detailImg = Instance.new("ImageLabel")
+	detailImg.Size = UDim2.new(1, 0, 1, 0)
+	detailImg.BackgroundTransparency = 1
+	detailImg.ScaleType = Enum.ScaleType.Crop
+	detailImg.ZIndex = 11
+	detailImg.ImageTransparency = 1
+	detailImg.Parent = imgWrap
+
+	if scriptData.image and scriptData.image ~= "" then
+		loadImageToLabel(detailImg, scriptData.image, fallLbl2)
+	end
+
+	local infoCard = Instance.new("Frame")
+	infoCard.Size = UDim2.new(1, 0, 0, 0)
+	infoCard.AutomaticSize = Enum.AutomaticSize.Y
+	infoCard.BackgroundColor3 = C.PANEL
+	infoCard.BorderSizePixel = 0
+	infoCard.LayoutOrder = order; order = order + 1
+	infoCard.Parent = detailScroll
+	corner(10, infoCard)
+	stroke(C.BORDER, 1, infoCard)
+	local infoList = Instance.new("UIListLayout")
+	infoList.SortOrder = Enum.SortOrder.LayoutOrder
+	infoList.Padding = UDim.new(0, 4)
+	infoList.Parent = infoCard
+	pad(10, 10, 12, 12, infoCard)
+
+	local titleV = makeLabel(scriptData.title or "N/A", 14, C.TEXT, Enum.Font.GothamBold, infoCard)
+	titleV.Size = UDim2.new(1, 0, 0, 0)
+	titleV.AutomaticSize = Enum.AutomaticSize.Y
+	titleV.TextWrapped = true
+	titleV.LayoutOrder = 1
+
+	local gameType = ""
+	if scriptData.isUniversal then gameType = "🌐 Universal"
+	elseif scriptData.game and scriptData.game.name then gameType = "🎮 "..scriptData.game.name
+	else gameType = scriptData.scriptType or "Unknown" end
+
+	local gameV = makeLabel(gameType, 11, C.TEXTSUB, Enum.Font.Gotham, infoCard)
+	gameV.Size = UDim2.new(1, 0, 0, 16)
+	gameV.LayoutOrder = 2
+
+	local authorName = (scriptData.owner and scriptData.owner.username) or (scriptData.user and scriptData.user.username) or "Unknown"
+	local authorV = makeLabel("👤 "..authorName, 11, C.ACCENT, Enum.Font.GothamSemibold, infoCard)
+	authorV.Size = UDim2.new(1, 0, 0, 16)
+	authorV.LayoutOrder = 3
+
+	if scriptData.createdAt then
+		local timeV = makeLabel("🕐 "..timeAgo(scriptData.createdAt), 11, C.TEXTDIM, Enum.Font.Gotham, infoCard)
+		timeV.Size = UDim2.new(1, 0, 0, 16)
+		timeV.LayoutOrder = 4
+	end
+
+	local likes = scriptData.likeCount or scriptData.likes or 0
+	local dislikes = scriptData.dislikeCount or scriptData.dislikes or 0
+	local views = scriptData.views or 0
+
+	local statsRow = Instance.new("Frame")
+	statsRow.Size = UDim2.new(1, 0, 0, 24)
+	statsRow.BackgroundTransparency = 1
+	statsRow.LayoutOrder = 5
+	statsRow.Parent = infoCard
+	local statsList = Instance.new("UIListLayout")
+	statsList.FillDirection = Enum.FillDirection.Horizontal
+	statsList.Padding = UDim.new(0, 10)
+	statsList.VerticalAlignment = Enum.VerticalAlignment.Center
+	statsList.Parent = statsRow
+
+	local function statLbl(txt, col)
+		local l = makeLabel(txt, 12, col, Enum.Font.GothamBold, statsRow)
+		l.Size = UDim2.new(0, 80, 1, 0)
+		return l
+	end
+	statLbl("👍 "..likes, C.LIKE)
+	statLbl("👎 "..dislikes, C.DISLIKE)
+	statLbl("👁 "..views, C.TEXTSUB)
+
+	local gameId = scriptData.game and scriptData.game.gameId
+	if not scriptData.isUniversal and gameId then
+		local gameRow = Instance.new("Frame")
+		gameRow.Size = UDim2.new(1, 0, 0, 32)
+		gameRow.BackgroundTransparency = 1
+		gameRow.LayoutOrder = 6
+		gameRow.Parent = infoCard
+		local gameRowList = Instance.new("UIListLayout")
+		gameRowList.FillDirection = Enum.FillDirection.Horizontal
+		gameRowList.Padding = UDim.new(0, 6)
+		gameRowList.VerticalAlignment = Enum.VerticalAlignment.Center
+		gameRowList.Parent = gameRow
+
+		local playBtn = makeButton("▶ Play Game", C.PLAYGAME, Color3.new(1, 1, 1), gameRow)
+		playBtn.Size = UDim2.new(0, 100, 0, 26)
+		playBtn.TextSize = 11; playBtn.ZIndex = 11
+		playBtn.MouseButton1Click:Connect(function()
+			pcall(function() TeleportService:Teleport(gameId, player) end)
+		end)
+
+		local copyGameBtn = makeButton("🔗 Copy Game", C.COPYGAME, C.TEXT, gameRow)
+		copyGameBtn.Size = UDim2.new(0, 100, 0, 26)
+		copyGameBtn.TextSize = 11; copyGameBtn.ZIndex = 11
+		copyGameBtn.MouseButton1Click:Connect(function()
+			local url = "https://www.roblox.com/games/"..tostring(gameId)
+			if setclipboard then setclipboard(url) elseif toclipboard then toclipboard(url) end
+		end)
+	end
+
+	if scriptData.features or scriptData.description then
+		local descCard = Instance.new("Frame")
+		descCard.Size = UDim2.new(1, 0, 0, 0)
+		descCard.AutomaticSize = Enum.AutomaticSize.Y
+		descCard.BackgroundColor3 = C.PANEL
+		descCard.BorderSizePixel = 0
+		descCard.LayoutOrder = order; order = order + 1
+		descCard.Parent = detailScroll
+		corner(10, descCard)
+		stroke(C.BORDER, 1, descCard)
+		local dPList = Instance.new("UIListLayout")
+		dPList.SortOrder = Enum.SortOrder.LayoutOrder
+		dPList.Padding = UDim.new(0, 4)
+		dPList.Parent = descCard
+		pad(10, 10, 12, 12, descCard)
+
+		local dHead = makeLabel("DESCRIPTION", 9, C.TEXTDIM, Enum.Font.GothamBold, descCard)
+		dHead.Size = UDim2.new(1, 0, 0, 12)
+		dHead.LayoutOrder = 1
+
+		local dVal = makeLabel(scriptData.features or scriptData.description or "", 12, C.TEXT, Enum.Font.Gotham, descCard)
+		dVal.Size = UDim2.new(1, 0, 0, 0)
+		dVal.AutomaticSize = Enum.AutomaticSize.Y
+		dVal.TextWrapped = true
+		dVal.LayoutOrder = 2
+
+		local hasDiscord = scriptData.discord and scriptData.discord ~= ""
+		local hasChangelog = scriptData.createdAt ~= nil
+
+		if hasDiscord or hasChangelog then
+			local extraRow = Instance.new("Frame")
+			extraRow.Size = UDim2.new(1, 0, 0, 30)
+			extraRow.BackgroundTransparency = 1
+			extraRow.LayoutOrder = 3
+			extraRow.Parent = descCard
+			local extraList = Instance.new("UIListLayout")
+			extraList.FillDirection = Enum.FillDirection.Horizontal
+			extraList.Padding = UDim.new(0, 6)
+			extraList.VerticalAlignment = Enum.VerticalAlignment.Center
+			extraList.Parent = extraRow
+
+			if hasDiscord then
+				local discordBtn = makeButton("💬 Discord", C.DISCORD, Color3.new(1, 1, 1), extraRow)
+				discordBtn.Size = UDim2.new(0, 90, 0, 24)
+				discordBtn.TextSize = 11; discordBtn.ZIndex = 11
+				discordBtn.MouseButton1Click:Connect(function()
+					if setclipboard then setclipboard(scriptData.discord)
+					elseif toclipboard then toclipboard(scriptData.discord) end
+				end)
+			end
+
+			if hasChangelog then
+				local clBtn = makeButton("📋 Changelog", C.CARD, C.ACCENT, extraRow)
+				clBtn.Size = UDim2.new(0, 110, 0, 24)
+				clBtn.TextSize = 11; clBtn.ZIndex = 11
+				stroke(C.ACCENT, 1, clBtn)
+				clBtn.MouseButton1Click:Connect(function()
+					openChangelog(scriptData)
+				end)
+			end
+		end
+	end
+
+	local codeCard = Instance.new("Frame")
+	codeCard.Size = UDim2.new(1, 0, 0, 210)
+	codeCard.BackgroundColor3 = Color3.fromRGB(13, 17, 23)
+	codeCard.BorderSizePixel = 0
+	codeCard.LayoutOrder = order; order = order + 1
+	codeCard.ClipsDescendants = true
+	codeCard.ZIndex = 10
+	codeCard.Parent = detailScroll
+	corner(10, codeCard)
+	stroke(C.BORDER, 1, codeCard)
+
+	local codeHeader = Instance.new("Frame")
+	codeHeader.Size = UDim2.new(1, 0, 0, 30)
+	codeHeader.BackgroundColor3 = C.PANEL
+	codeHeader.BorderSizePixel = 0
+	codeHeader.ZIndex = 11
+	codeHeader.Parent = codeCard
+
+	local codeLblH = makeLabel("script.lua", 11, C.TEXTSUB, Enum.Font.Code, codeHeader)
+	codeLblH.Size = UDim2.new(1, -10, 1, 0)
+	codeLblH.Position = UDim2.new(0, 10, 0, 0)
+	codeLblH.ZIndex = 11
+
+	local codeScroll = Instance.new("ScrollingFrame")
+	codeScroll.Size = UDim2.new(1, 0, 0, 180)
+	codeScroll.Position = UDim2.new(0, 0, 0, 30)
+	codeScroll.BackgroundTransparency = 1
+	codeScroll.BorderSizePixel = 0
+	codeScroll.ScrollBarThickness = 3
+	codeScroll.ScrollBarImageColor3 = C.ACCENT2
+	codeScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	codeScroll.AutomaticCanvasSize = Enum.AutomaticSize.XY
+	codeScroll.ZIndex = 10
+	codeScroll.Parent = codeCard
+
+	local rawScript = scriptData.script or ""
+	local codeLabel = Instance.new("TextLabel")
+	codeLabel.Text = rawScript
+	codeLabel.Font = Enum.Font.Code
+	codeLabel.TextSize = 11
+	codeLabel.TextColor3 = C.TEXT
+	codeLabel.BackgroundTransparency = 1
+	codeLabel.TextXAlignment = Enum.TextXAlignment.Left
+	codeLabel.TextYAlignment = Enum.TextYAlignment.Top
+	codeLabel.TextWrapped = false
+	codeLabel.Size = UDim2.new(0, math.max(280, #rawScript * 7), 0, 0)
+	codeLabel.AutomaticSize = Enum.AutomaticSize.Y
+	codeLabel.RichText = true
+	codeLabel.ZIndex = 11
+	codeLabel.Parent = codeScroll
+	pad(6, 6, 8, 8, codeLabel)
+	task.spawn(function()
+		local hl = syntaxHighlight(rawScript)
+		codeLabel.Text = hl
+	end)
+
+	local btnRow = Instance.new("Frame")
+	btnRow.Size = UDim2.new(1, 0, 0, 36)
+	btnRow.BackgroundTransparency = 1
+	btnRow.LayoutOrder = order; order = order + 1
+	btnRow.Parent = detailScroll
+	local btnList = Instance.new("UIListLayout")
+	btnList.FillDirection = Enum.FillDirection.Horizontal
+	btnList.Padding = UDim.new(0, 5)
+	btnList.VerticalAlignment = Enum.VerticalAlignment.Center
+	btnList.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	btnList.Parent = btnRow
+
+	local execBtn = makeButton("▶ Run", C.EXEC, Color3.new(1, 1, 1), btnRow)
+	execBtn.Size = UDim2.new(0, 72, 0, 30)
+	execBtn.ZIndex = 11
+	execBtn.MouseButton1Click:Connect(function()
+		local ok2, err = pcall(function()
+			if loadstring then loadstring(rawScript)() end
+		end)
+		if not ok2 then warn("[BloxSearch] Execute error: "..tostring(err)) end
+	end)
+
+	local copyBtn = makeButton("📋 Copy", C.COPY, Color3.new(1, 1, 1), btnRow)
+	copyBtn.Size = UDim2.new(0, 72, 0, 30)
+	copyBtn.ZIndex = 11
+	copyBtn.MouseButton1Click:Connect(function()
+		if setclipboard then setclipboard(rawScript)
+		elseif toclipboard then toclipboard(rawScript) end
+	end)
+
+	local dlBtn = makeButton("⬇ Save", C.DOWNLOAD, Color3.new(1, 1, 1), btnRow)
+	dlBtn.Size = UDim2.new(0, 68, 0, 30)
+	dlBtn.ZIndex = 11
+	dlBtn.MouseButton1Click:Connect(function()
+		local safeName = (scriptData.title or "script"):gsub("[^%w%s%-_]", ""):sub(1, 40)
+		local path = FOLDER_NAME.."/"..safeName..".txt"
+		safeWrite(path, rawScript)
+		local metaPath = FOLDER_NAME.."/"..safeName..".meta.json"
+		local ok3, meta = pcall(HttpService.JSONEncode, HttpService, {
+			title = scriptData.title,
+			slug = scriptData.slug,
+			author = (scriptData.owner and scriptData.owner.username) or "Unknown",
+			image = scriptData.image or "",
+			description = scriptData.features or "",
+			createdAt = scriptData.createdAt or "",
+			updatedAt = scriptData.updatedAt or "",
+			views = scriptData.views or 0,
+			likes = scriptData.likeCount or 0,
+			dislikes = scriptData.dislikeCount or 0,
+			game = scriptData.isUniversal and "Universal" or (scriptData.game and scriptData.game.name or "Unknown"),
+			gameId = scriptData.game and scriptData.game.gameId or 0,
+			discord = scriptData.discord or "",
+		})
+		if ok3 then safeWrite(metaPath, meta) end
+	end)
+
+	local copyLinkBtn = makeButton("🔗 Link", C.COPYLINK, Color3.new(1, 1, 1), btnRow)
+	copyLinkBtn.Size = UDim2.new(0, 62, 0, 30)
+	copyLinkBtn.ZIndex = 11
+	copyLinkBtn.MouseButton1Click:Connect(function()
+		local found = rawScript:match("(https?://[^%s\"']+)")
+		if found then
+			if setclipboard then setclipboard(found)
+			elseif toclipboard then toclipboard(found) end
+		end
+	end)
+
+	if scriptData.comments and #scriptData.comments > 0 then
+		local cmtCard = Instance.new("Frame")
+		cmtCard.Size = UDim2.new(1, 0, 0, 0)
+		cmtCard.AutomaticSize = Enum.AutomaticSize.Y
+		cmtCard.BackgroundColor3 = C.PANEL
+		cmtCard.BorderSizePixel = 0
+		cmtCard.LayoutOrder = order; order = order + 1
+		cmtCard.Parent = detailScroll
+		corner(10, cmtCard)
+		stroke(C.BORDER, 1, cmtCard)
+		local cmtPList = Instance.new("UIListLayout")
+		cmtPList.SortOrder = Enum.SortOrder.LayoutOrder
+		cmtPList.Padding = UDim.new(0, 6)
+		cmtPList.Parent = cmtCard
+		pad(10, 10, 12, 12, cmtCard)
+
+		local cmtHead = makeLabel("COMMENTS", 9, C.TEXTDIM, Enum.Font.GothamBold, cmtCard)
+		cmtHead.Size = UDim2.new(1, 0, 0, 12)
+		cmtHead.LayoutOrder = 1
+
+		for ci, cmt in ipairs(scriptData.comments) do
+			if ci > 5 then break end
+			local cBox = Instance.new("Frame")
+			cBox.Size = UDim2.new(1, 0, 0, 0)
+			cBox.AutomaticSize = Enum.AutomaticSize.Y
+			cBox.BackgroundColor3 = C.CARD
+			cBox.BorderSizePixel = 0
+			cBox.LayoutOrder = ci + 1
+			corner(6, cBox)
+			pad(6, 6, 8, 8, cBox)
+			cBox.Parent = cmtCard
+			local cList = Instance.new("UIListLayout")
+			cList.SortOrder = Enum.SortOrder.LayoutOrder
+			cList.Padding = UDim.new(0, 2)
+			cList.Parent = cBox
+			local cu = makeLabel("👤 "..(cmt.user and cmt.user.username or "Unknown"), 10, C.ACCENT, Enum.Font.GothamBold, cBox)
+			cu.Size = UDim2.new(1, 0, 0, 14)
+			cu.LayoutOrder = 1
+			local ct = makeLabel(cmt.text or "", 11, C.TEXT, Enum.Font.Gotham, cBox)
+			ct.Size = UDim2.new(1, 0, 0, 0)
+			ct.AutomaticSize = Enum.AutomaticSize.Y
+			ct.TextWrapped = true
+			ct.LayoutOrder = 2
+		end
+	end
+end
+
+local function openDetail(slug, scriptDataOpt)
+	if currentDetailSlug == slug and detailPanelOpen then
+		closeDetailPanel()
+		return
+	end
+	currentDetailSlug = slug
+	if not detailPanelOpen then openDetailPanel() end
+	clearDetail()
+
+	local loadLbl = makeLabel("Loading script...", 13, C.TEXTSUB, Enum.Font.Gotham, detailScroll)
+	loadLbl.Size = UDim2.new(1, 0, 0, 30)
+	loadLbl.TextXAlignment = Enum.TextXAlignment.Center
+	loadLbl.LayoutOrder = 1
+
+	task.spawn(function()
+		local data = scriptDataOpt or fetchScriptDetail(slug)
+		if not data then
+			loadLbl.Text = "Failed to load script."
+			return
+		end
+		populateDetail(data)
+	end)
+end
+
+local function clearGrid()
+	for _, c in ipairs(scrollFrame:GetChildren()) do
+		if not c:IsA("UIGridLayout") and not c:IsA("UIPadding") then
+			c:Destroy()
+		end
+	end
+end
+
+local function makePlaceholderColor(title)
+	local hash = 0
+	for i = 1, #(title or "") do hash = hash + string.byte(title, i) end
+	local palette = {
+		Color3.fromRGB(30, 50, 80),
+		Color3.fromRGB(20, 60, 50),
+		Color3.fromRGB(50, 30, 70),
+		Color3.fromRGB(60, 40, 20),
+		Color3.fromRGB(20, 40, 70),
+		Color3.fromRGB(40, 55, 30),
+	}
+	return palette[(hash % #palette) + 1]
+end
+
+local function populateGrid(scripts)
+	clearGrid()
+	if #scripts == 0 then
+		local noLbl = makeLabel("No scripts found.", 13, C.TEXTSUB, Enum.Font.Gotham, scrollFrame)
+		noLbl.Size = UDim2.new(1, 0, 0, 40)
+		noLbl.TextXAlignment = Enum.TextXAlignment.Center
+		noLbl.LayoutOrder = 1
+		return
+	end
+	for i, s in ipairs(scripts) do
+		local card = Instance.new("TextButton")
+		card.Size = UDim2.new(0, CARD_W, 0, CARD_H)
+		card.BackgroundColor3 = C.CARD
+		card.BorderSizePixel = 0
+		card.Text = ""
+		card.AutoButtonColor = false
+		card.LayoutOrder = i
+		card.ClipsDescendants = true
+		card.ZIndex = 3
+		card.Parent = scrollFrame
+		corner(10, card)
+		stroke(C.BORDER, 1, card)
+
+		card.MouseEnter:Connect(function()
+			TweenService:Create(card, TweenInfo.new(0.15), {BackgroundColor3 = C.CARDH}):Play()
+		end)
+		card.MouseLeave:Connect(function()
+			TweenService:Create(card, TweenInfo.new(0.15), {BackgroundColor3 = C.CARD}):Play()
+		end)
+
+		local IMG_H = math.floor(CARD_H * 0.55)
+		local imgFrame = Instance.new("Frame")
+		imgFrame.Size = UDim2.new(1, 0, 0, IMG_H)
+		imgFrame.BackgroundColor3 = makePlaceholderColor(s.title)
+		imgFrame.BorderSizePixel = 0
+		imgFrame.ZIndex = 3
+		imgFrame.ClipsDescendants = true
+		imgFrame.Parent = card
+		corner(10, imgFrame)
+
+		local imgFallLbl = makeLabel("📃", 26, C.TEXTSUB, Enum.Font.GothamBold, imgFrame)
+		imgFallLbl.Size = UDim2.new(1, 0, 1, 0)
+		imgFallLbl.TextXAlignment = Enum.TextXAlignment.Center
+		imgFallLbl.TextYAlignment = Enum.TextYAlignment.Center
+		imgFallLbl.ZIndex = 3
+
+		local imgLabel = Instance.new("ImageLabel")
+		imgLabel.Size = UDim2.new(1, 0, 1, 0)
+		imgLabel.BackgroundTransparency = 1
+		imgLabel.ScaleType = Enum.ScaleType.Crop
+		imgLabel.ZIndex = 4
+		imgLabel.ImageTransparency = 1
+		imgLabel.Parent = imgFrame
+
+		local imgUrl = s.image or ""
+		if imgUrl ~= "" then
+			loadImageToLabel(imgLabel, imgUrl, imgFallLbl)
+		end
+
+		if s.isUniversal and (not imgUrl or imgUrl == "") then
+			imgFallLbl.Text = "🌐"
+		end
+
+		addTagsToCard(imgFrame, s, 4)
+
+		local bottomH = CARD_H - IMG_H
+		local bottomPad = Instance.new("Frame")
+		bottomPad.Size = UDim2.new(1, 0, 0, bottomH)
+		bottomPad.Position = UDim2.new(0, 0, 0, IMG_H)
+		bottomPad.BackgroundTransparency = 1
+		bottomPad.ZIndex = 3
+		bottomPad.Parent = card
+
+		local bList = Instance.new("UIListLayout")
+		bList.SortOrder = Enum.SortOrder.LayoutOrder
+		bList.Padding = UDim.new(0, 2)
+		bList.Parent = bottomPad
+		pad(5, 4, 6, 6, bottomPad)
+
+		local titleL = makeLabel(s.title or "Untitled", 11, C.TEXT, Enum.Font.GothamBold, bottomPad)
+		titleL.Size = UDim2.new(1, 0, 0, 0)
+		titleL.AutomaticSize = Enum.AutomaticSize.Y
+		titleL.TextWrapped = true
+		titleL.TextYAlignment = Enum.TextYAlignment.Top
+		titleL.LayoutOrder = 1
+		titleL.ZIndex = 4
+
+		local gameL = makeLabel(
+			(s.isUniversal and "🌐 Universal") or
+			(s.game and s.game.name and "🎮 "..s.game.name:sub(1, 16)) or "🎮 Unknown",
+			9, C.TEXTDIM, Enum.Font.Gotham, bottomPad
+		)
+		gameL.Size = UDim2.new(1, 0, 0, 13)
+		gameL.TextWrapped = true
+		gameL.LayoutOrder = 2
+		gameL.ZIndex = 4
+
+		local viewL = makeLabel("👁 "..(s.views or 0), 9, C.TEXTDIM, Enum.Font.Gotham, bottomPad)
+		viewL.Size = UDim2.new(1, 0, 0, 13)
+		viewL.LayoutOrder = 3
+		viewL.ZIndex = 4
+
+		card.MouseButton1Click:Connect(function()
+			ripple(card, C.ACCENT)
+			openDetail(s.slug or s._id, nil)
+		end)
+	end
+end
+
+local currentPage = 1
+local currentTotalPages = 1
+local currentMode = "trending"
+local currentQuery = ""
+local isLoading = false
+local allScripts = {}
+
+local function loadMore()
+	if isLoading then return end
+	if currentPage >= currentTotalPages then return end
+	if currentMode == "trending" then return end
+	isLoading = true
+	currentPage = currentPage + 1
+	task.spawn(function()
+		local newScripts, total
+		if currentMode == "recent" then
+			newScripts, total = fetchRecent(currentPage)
+		elseif currentMode == "search" then
+			newScripts, total = fetchSearch(currentQuery, currentPage)
+		end
+		if newScripts then
+			for _, s in ipairs(newScripts) do table.insert(allScripts, s) end
+			currentTotalPages = total
+			populateGrid(allScripts)
+		end
+		isLoading = false
+	end)
+end
+
+scrollFrame:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+	local pos = scrollFrame.CanvasPosition.Y
+	local size = scrollFrame.AbsoluteCanvasSize.Y
+	local visible = scrollFrame.AbsoluteSize.Y
+	if size - pos - visible < 300 then loadMore() end
+end)
+
+local function loadTab(mode)
+	if isLoading then return end
+	isLoading = true
+	startLoading()
+	clearGrid()
+	allScripts = {}
+	currentPage = 1
+	currentTotalPages = 1
+	currentMode = mode
+	task.spawn(function()
+		local scripts, total
+		if mode == "trending" then
+			scripts = fetchTrending()
+			total = 1
+		elseif mode == "recent" then
+			scripts, total = fetchRecent(1)
+		end
+		allScripts = scripts or {}
+		currentTotalPages = total or 1
+		populateGrid(allScripts)
+		stopLoading()
+		isLoading = false
+	end)
+end
+
+local function loadDownloads()
+	clearGrid()
+	allScripts = {}
+	if not (isfolder and isfile and listfiles) then
+		local noLbl = makeLabel("File API not available.", 13, C.TEXTSUB, Enum.Font.Gotham, scrollFrame)
+		noLbl.Size = UDim2.new(1, 0, 0, 40)
+		noLbl.TextXAlignment = Enum.TextXAlignment.Center
+		noLbl.LayoutOrder = 1
+		return
+	end
+	if not isfolder(FOLDER_NAME) then makefolder(FOLDER_NAME) end
+	local files = listfiles(FOLDER_NAME)
+	local downloaded = {}
+	for _, f in ipairs(files) do
+		if f:match("%.txt$") and not f:match("%.meta%.") then
+			table.insert(downloaded, f)
+		end
+	end
+	if #downloaded == 0 then
+		local noLbl = makeLabel("No downloads yet.", 13, C.TEXTSUB, Enum.Font.Gotham, scrollFrame)
+		noLbl.Size = UDim2.new(1, 0, 0, 40)
+		noLbl.TextXAlignment = Enum.TextXAlignment.Center
+		noLbl.LayoutOrder = 1
+		return
+	end
+
+	local function rebuildDownloadsGrid()
+		loadDownloads()
+	end
+
+	for i, path in ipairs(downloaded) do
+		local rawName = path:match("([^/\\]+)%.txt$") or "Script"
+		local metaPath = FOLDER_NAME.."/"..rawName..".meta.json"
+		local meta = {}
+		if isfile(metaPath) then
+			local rawMeta = safeRead(metaPath)
+			if rawMeta then
+				local ok2, m = pcall(HttpService.JSONDecode, HttpService, rawMeta)
+				if ok2 then meta = m end
+			end
+		end
+		local scriptContent = safeRead(path) or ""
+
+		local card = Instance.new("TextButton")
+		card.Size = UDim2.new(0, CARD_W, 0, CARD_H)
+		card.BackgroundColor3 = C.CARD
+		card.BorderSizePixel = 0
+		card.Text = ""
+		card.AutoButtonColor = false
+		card.LayoutOrder = i
+		card.ClipsDescendants = true
+		card.ZIndex = 3
+		card.Parent = scrollFrame
+		corner(10, card)
+		stroke(C.BORDER, 1, card)
+
+		card.MouseEnter:Connect(function()
+			TweenService:Create(card, TweenInfo.new(0.15), {BackgroundColor3 = C.CARDH}):Play()
+		end)
+		card.MouseLeave:Connect(function()
+			TweenService:Create(card, TweenInfo.new(0.15), {BackgroundColor3 = C.CARD}):Play()
+		end)
+
+		local IMG_H = math.floor(CARD_H * 0.45)
+		local imgF = Instance.new("Frame")
+		imgF.Size = UDim2.new(1, 0, 0, IMG_H)
+		imgF.BackgroundColor3 = makePlaceholderColor(rawName)
+		imgF.BorderSizePixel = 0
+		imgF.ZIndex = 3
+		imgF.ClipsDescendants = true
+		imgF.Parent = card
+		corner(10, imgF)
+
+		local fallLb = makeLabel("⬇️", 22, C.TEXTSUB, Enum.Font.GothamBold, imgF)
+		fallLb.Size = UDim2.new(1, 0, 1, 0)
+		fallLb.TextXAlignment = Enum.TextXAlignment.Center
+		fallLb.TextYAlignment = Enum.TextYAlignment.Center
+		fallLb.ZIndex = 3
+
+		local imgL2 = Instance.new("ImageLabel")
+		imgL2.Size = UDim2.new(1, 0, 1, 0)
+		imgL2.BackgroundTransparency = 1
+		imgL2.ScaleType = Enum.ScaleType.Crop
+		imgL2.ZIndex = 4
+		imgL2.ImageTransparency = 1
+		imgL2.Parent = imgF
+
+		if meta.image and meta.image ~= "" then
+			loadImageToLabel(imgL2, meta.image, fallLb)
+		end
+
+		local bp = Instance.new("Frame")
+		bp.Size = UDim2.new(1, 0, 0, CARD_H - IMG_H - 32)
+		bp.Position = UDim2.new(0, 0, 0, IMG_H)
+		bp.BackgroundTransparency = 1
+		bp.ZIndex = 3
+		bp.Parent = card
+		local bL2 = Instance.new("UIListLayout")
+		bL2.Padding = UDim.new(0, 2)
+		bL2.Parent = bp
+		pad(5, 2, 6, 6, bp)
+
+		local tL = makeLabel(meta.title or rawName, 11, C.TEXT, Enum.Font.GothamBold, bp)
+		tL.Size = UDim2.new(1, 0, 0, 0)
+		tL.AutomaticSize = Enum.AutomaticSize.Y
+		tL.TextWrapped = true
+		tL.LayoutOrder = 1
+		tL.ZIndex = 4
+
+		local aL = makeLabel("👤 "..(meta.author or "Unknown"), 9, C.TEXTDIM, Enum.Font.Gotham, bp)
+		aL.Size = UDim2.new(1, 0, 0, 13)
+		aL.LayoutOrder = 2
+		aL.ZIndex = 4
+
+		local dlBtnRow = Instance.new("Frame")
+		dlBtnRow.Size = UDim2.new(1, -8, 0, 26)
+		dlBtnRow.Position = UDim2.new(0, 4, 1, -30)
+		dlBtnRow.BackgroundTransparency = 1
+		dlBtnRow.ZIndex = 4
+		dlBtnRow.Parent = card
+
+		local dlBtnList = Instance.new("UIListLayout")
+		dlBtnList.FillDirection = Enum.FillDirection.Horizontal
+		dlBtnList.Padding = UDim.new(0, 4)
+		dlBtnList.VerticalAlignment = Enum.VerticalAlignment.Center
+		dlBtnList.Parent = dlBtnRow
+
+		local exB = makeButton("▶", C.EXEC, Color3.new(1, 1, 1), dlBtnRow)
+		exB.Size = UDim2.new(0, 28, 0, 22)
+		exB.TextSize = 11; exB.ZIndex = 5
+		exB.MouseButton1Click:Connect(function()
+			pcall(function() if loadstring then loadstring(scriptContent)() end end)
+		end)
+
+		local cpB = makeButton("📋", C.COPY, Color3.new(1, 1, 1), dlBtnRow)
+		cpB.Size = UDim2.new(0, 26, 0, 22)
+		cpB.TextSize = 10; cpB.ZIndex = 5
+		cpB.MouseButton1Click:Connect(function()
+			if setclipboard then setclipboard(scriptContent)
+			elseif toclipboard then toclipboard(scriptContent) end
+		end)
+
+		if meta.slug and meta.slug ~= "" then
+			local vwB = makeButton("🔍", C.CARD, C.ACCENT, dlBtnRow)
+			vwB.Size = UDim2.new(0, 26, 0, 22)
+			vwB.TextSize = 10; vwB.ZIndex = 5
+			stroke(C.BORDER, 1, vwB)
+			vwB.MouseButton1Click:Connect(function()
+				currentTab = "🔥 Trending"
+				for nm, tb2 in pairs(tabButtons) do
+					TweenService:Create(tb2, TweenInfo.new(0.15), {TextColor3 = C.TEXTSUB}):Play()
+					if tabLines[nm] then
+						TweenService:Create(tabLines[nm], TweenInfo.new(0.2), {Size = UDim2.new(0, 0, 0, 2)}):Play()
+					end
+				end
+				TweenService:Create(tabButtons["🔥 Trending"], TweenInfo.new(0.15), {TextColor3 = C.TEXT}):Play()
+				TweenService:Create(tabLines["🔥 Trending"], TweenInfo.new(0.2), {Size = UDim2.new(0.7, 0, 0, 2)}):Play()
+				loadTab("trending")
+				task.delay(0.2, function() openDetail(meta.slug, nil) end)
+			end)
+		end
+
+		local trashB = makeButton("🗑️", C.TRASH, Color3.new(1, 1, 1), dlBtnRow)
+		trashB.Size = UDim2.new(0, 26, 0, 22)
+		trashB.TextSize = 10; trashB.ZIndex = 5
+		trashB.MouseButton1Click:Connect(function()
+			pcall(function()
+				if isfile and isfile(path) then
+					delfile(path)
+				end
+			end)
+			pcall(function()
+				if isfile and isfile(metaPath) then
+					delfile(metaPath)
+				end
+			end)
+			card:Destroy()
+		end)
+	end
+end
+
+local function updateTabs()
+	for name, tb in pairs(tabButtons) do
+		local tl = tabLines[name]
+		if name == currentTab then
+			TweenService:Create(tb, TweenInfo.new(0.18), {TextColor3 = C.TEXT}):Play()
+			if tl then TweenService:Create(tl, TweenInfo.new(0.22, Enum.EasingStyle.Quint), {Size = UDim2.new(0.7, 0, 0, 2)}):Play() end
+		else
+			TweenService:Create(tb, TweenInfo.new(0.18), {TextColor3 = C.TEXTSUB}):Play()
+			if tl then TweenService:Create(tl, TweenInfo.new(0.18), {Size = UDim2.new(0, 0, 0, 2)}):Play() end
+		end
+	end
+end
+
+for _, name in ipairs(TAB_NAMES) do
+	tabButtons[name].MouseButton1Click:Connect(function()
+		currentTab = name
+		updateTabs()
+		if name == "🔥 Trending" then loadTab("trending")
+		elseif name == "🕐 Recent" then loadTab("recent")
+		elseif name == "⬇️ Downloads" then loadDownloads()
+		end
+	end)
+end
+
+local function updateHistoryUI()
+	for _, c in ipairs(historyDropdown:GetChildren()) do
+		if not c:IsA("UIListLayout") and not c:IsA("UIPadding") then c:Destroy() end
+	end
+	local history = loadHistory()
+	if #history == 0 then
+		historyDropdown.Visible = false
+		return
+	end
+	for i, q in ipairs(history) do
+		local hBtn = Instance.new("TextButton")
+		hBtn.Text = "🕐  "..q
+		hBtn.Font = Enum.Font.Gotham
+		hBtn.TextSize = 12
+		hBtn.TextColor3 = C.TEXTSUB
+		hBtn.BackgroundTransparency = 1
+		hBtn.TextXAlignment = Enum.TextXAlignment.Left
+		hBtn.Size = UDim2.new(1, 0, 0, 28)
+		hBtn.LayoutOrder = i
+		hBtn.ZIndex = 21
+		hBtn.Parent = historyDropdown
+		hBtn.MouseEnter:Connect(function()
+			TweenService:Create(hBtn, TweenInfo.new(0.1), {TextColor3 = C.TEXT}):Play()
+		end)
+		hBtn.MouseLeave:Connect(function()
+			TweenService:Create(hBtn, TweenInfo.new(0.1), {TextColor3 = C.TEXTSUB}):Play()
+		end)
+		hBtn.MouseButton1Click:Connect(function()
+			searchBox.Text = q
+			historyDropdown.Visible = false
+		end)
+	end
+	task.wait()
+	local totalH = historyLayout.AbsoluteContentSize.Y + 8
+	historyDropdown.Size = UDim2.new(1, -16, 0, 0)
+	TweenService:Create(historyDropdown, TweenInfo.new(0.2, Enum.EasingStyle.Quint), {
+		Size = UDim2.new(1, -16, 0, totalH)
+	}):Play()
+	historyDropdown.Visible = true
+end
+
+searchBox.Focused:Connect(function()
+	TweenService:Create(searchContainer, TweenInfo.new(0.18), {BackgroundColor3 = C.CARD}):Play()
+	updateHistoryUI()
+end)
+
+searchBox.FocusLost:Connect(function(enter)
+	TweenService:Create(searchContainer, TweenInfo.new(0.18), {BackgroundColor3 = C.INPUT}):Play()
+	task.delay(0.25, function() historyDropdown.Visible = false end)
+	if enter then
+		local q = searchBox.Text
+		if q ~= "" then
+			addToHistory(q)
+			currentQuery = q
+			currentMode = "search"
+			currentPage = 1
+			allScripts = {}
+			clearGrid()
+			startLoading()
+			isLoading = true
+			task.spawn(function()
+				local scripts, total = fetchSearch(q, 1)
+				allScripts = scripts or {}
+				currentTotalPages = total or 1
+				populateGrid(allScripts)
+				stopLoading()
+				isLoading = false
+			end)
+		else
+			if currentTab == "🔥 Trending" then loadTab("trending")
+			elseif currentTab == "🕐 Recent" then loadTab("recent")
+			elseif currentTab == "⬇️ Downloads" then loadDownloads()
+			end
+		end
+	end
+end)
+
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	if searchBox.Text == "" then updateHistoryUI() end
+end)
+
+local advModal = nil
+local activeCtxMenu = nil
+
+local function closeCtxMenu()
+	if activeCtxMenu then
+		activeCtxMenu:Destroy()
+		activeCtxMenu = nil
+	end
+end
+
+local function makeCtxMenu(options, currentVal, onSelect, anchorFrame)
+	closeCtxMenu()
+	local ctx = Instance.new("Frame")
+	ctx.Name = "CtxMenu"
+	ctx.BackgroundColor3 = C.CTX_BG
+	ctx.BorderSizePixel = 0
+	ctx.ZIndex = 200
+	ctx.Size = UDim2.new(0, 110, 0, #options * 26 + 8)
+	ctx.Parent = gui
+	corner(6, ctx)
+	stroke(C.BORDER, 1, ctx)
+	activeCtxMenu = ctx
+
+	local ap = anchorFrame.AbsolutePosition
+	local as = anchorFrame.AbsoluteSize
+	local cx = ap.X
+	local cy = ap.Y + as.Y + 2
+	if cy + #options * 26 + 8 > SH then cy = ap.Y - (#options * 26 + 12) end
+	ctx.Position = UDim2.new(0, cx, 0, cy)
+
+	local ctxList = Instance.new("UIListLayout")
+	ctxList.SortOrder = Enum.SortOrder.LayoutOrder
+	ctxList.Padding = UDim.new(0, 0)
+	ctxList.Parent = ctx
+	pad(4, 4, 4, 4, ctx)
+
+	for oi, opt in ipairs(options) do
+		local optBtn = Instance.new("TextButton")
+		optBtn.Text = (opt == currentVal and "✓ " or "  ")..opt
+		optBtn.Font = Enum.Font.Gotham
+		optBtn.TextSize = 12
+		optBtn.TextColor3 = (opt == currentVal) and C.ACCENT or C.TEXT
+		optBtn.BackgroundColor3 = C.CTX_BG
+		optBtn.AutoButtonColor = false
+		optBtn.BackgroundTransparency = 0
+		optBtn.TextXAlignment = Enum.TextXAlignment.Left
+		optBtn.Size = UDim2.new(1, 0, 0, 24)
+		optBtn.LayoutOrder = oi
+		optBtn.ZIndex = 201
+		optBtn.Parent = ctx
+		corner(4, optBtn)
+		pad(0, 0, 6, 4, optBtn)
+
+		optBtn.MouseEnter:Connect(function()
+			TweenService:Create(optBtn, TweenInfo.new(0.1), {BackgroundColor3 = C.CTX_HOVER}):Play()
+		end)
+		optBtn.MouseLeave:Connect(function()
+			TweenService:Create(optBtn, TweenInfo.new(0.1), {BackgroundColor3 = C.CTX_BG}):Play()
+		end)
+		optBtn.MouseButton1Click:Connect(function()
+			onSelect(opt)
+			closeCtxMenu()
+		end)
+	end
+
+	UserInputService.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			local mp = UserInputService:GetMouseLocation()
+			local ap2 = ctx.AbsolutePosition
+			local as2 = ctx.AbsoluteSize
+			if mp.X < ap2.X or mp.X > ap2.X + as2.X or mp.Y < ap2.Y or mp.Y > ap2.Y + as2.Y then
+				closeCtxMenu()
+			end
+		end
+	end)
+end
+
+local function openAdvancedModal()
+	if advModal then advModal:Destroy() advModal = nil end
+
+	local tempSettings = {}
+	for k, v in pairs(advSettings) do tempSettings[k] = v end
+
+	local modW = math.min(MAIN_W + 40, 400)
+	local modH = math.min(SH - 40, 540)
+
+	local overlay = Instance.new("Frame")
+	overlay.Size = UDim2.new(1, 0, 1, 0)
+	overlay.BackgroundColor3 = Color3.new(0, 0, 0)
+	overlay.BackgroundTransparency = 0.45
+	overlay.BorderSizePixel = 0
+	overlay.ZIndex = 50
+	overlay.Parent = gui
+	advModal = overlay
+
+	local modFrame = Instance.new("Frame")
+	modFrame.Size = UDim2.new(0, modW, 0, modH)
+	modFrame.Position = UDim2.new(0.5, -modW/2, 0.5, -modH/2)
+	modFrame.BackgroundColor3 = C.MODAL_BG
+	modFrame.BorderSizePixel = 0
+	modFrame.ClipsDescendants = true
+	modFrame.ZIndex = 51
+	modFrame.Parent = overlay
+	corner(14, modFrame)
+	stroke(C.BORDER, 1.5, modFrame)
+
+	local modTop = Instance.new("Frame")
+	modTop.Size = UDim2.new(1, 0, 0, 46)
+	modTop.BackgroundColor3 = C.MODAL_PANEL
+	modTop.BorderSizePixel = 0
+	modTop.ZIndex = 52
+	modTop.Parent = modFrame
+	corner(14, modTop)
+
+	local modTopFill = Instance.new("Frame")
+	modTopFill.Size = UDim2.new(1, 0, 0, 14)
+	modTopFill.Position = UDim2.new(0, 0, 1, -14)
+	modTopFill.BackgroundColor3 = C.MODAL_PANEL
+	modTopFill.BorderSizePixel = 0
+	modTopFill.ZIndex = 51
+	modTopFill.Parent = modTop
+
+	local modTopBorder = Instance.new("Frame")
+	modTopBorder.Size = UDim2.new(1, 0, 0, 1)
+	modTopBorder.Position = UDim2.new(0, 0, 1, -1)
+	modTopBorder.BackgroundColor3 = C.BORDER
+	modTopBorder.BorderSizePixel = 0
+	modTopBorder.ZIndex = 53
+	modTopBorder.Parent = modTop
+
+	local modTitleLbl = makeLabel("⚙️  Advanced Search", 14, C.TEXT, Enum.Font.GothamBold, modTop)
+	modTitleLbl.Size = UDim2.new(1, -20, 1, 0)
+	modTitleLbl.Position = UDim2.new(0, 14, 0, 0)
+	modTitleLbl.ZIndex = 53
+
+	makeDraggable(modFrame, modTop)
+
+	local modScroll = Instance.new("ScrollingFrame")
+	modScroll.Size = UDim2.new(1, 0, 1, -106)
+	modScroll.Position = UDim2.new(0, 0, 0, 46)
+	modScroll.BackgroundTransparency = 1
+	modScroll.BorderSizePixel = 0
+	modScroll.ScrollBarThickness = 3
+	modScroll.ScrollBarImageColor3 = C.ACCENT2
+	modScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	modScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	modScroll.ZIndex = 52
+	modScroll.Parent = modFrame
+
+	local modList = Instance.new("UIListLayout")
+	modList.SortOrder = Enum.SortOrder.LayoutOrder
+	modList.Padding = UDim.new(0, 10)
+	modList.Parent = modScroll
+	pad(12, 12, 12, 12, modScroll)
+
+	local sectionOrder = 1
+
+	local function makeSection(title)
+		local sec = Instance.new("Frame")
+		sec.Size = UDim2.new(1, 0, 0, 0)
+		sec.AutomaticSize = Enum.AutomaticSize.Y
+		sec.BackgroundColor3 = C.MODAL_PANEL
+		sec.BorderSizePixel = 0
+		sec.LayoutOrder = sectionOrder; sectionOrder = sectionOrder + 1
+		sec.Parent = modScroll
+		corner(10, sec)
+		stroke(C.BORDER, 1, sec)
+		local secList = Instance.new("UIListLayout")
+		secList.SortOrder = Enum.SortOrder.LayoutOrder
+		secList.Padding = UDim.new(0, 6)
+		secList.Parent = sec
+		pad(10, 10, 12, 12, sec)
+
+		local secHead = makeLabel(title, 9, C.TEXTDIM, Enum.Font.GothamBold, sec)
+		secHead.Size = UDim2.new(1, 0, 0, 12)
+		secHead.LayoutOrder = 1
+
+		return sec, secList
+	end
+
+	local function makeRow(parent, labelTxt, rowOrder)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 28)
+		row.BackgroundTransparency = 1
+		row.LayoutOrder = rowOrder
+		row.Parent = parent
+		local rowList = Instance.new("UIListLayout")
+		rowList.FillDirection = Enum.FillDirection.Horizontal
+		rowList.Padding = UDim.new(0, 8)
+		rowList.VerticalAlignment = Enum.VerticalAlignment.Center
+		rowList.Parent = row
+		local lbl = makeLabel(labelTxt, 12, C.TEXT, Enum.Font.Gotham, row)
+		lbl.Size = UDim2.new(0, 110, 1, 0)
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		return row
+	end
+
+	local function makeToggleBtn(parent, getValue, getLabel, onClick)
+		local btn = Instance.new("TextButton")
+		btn.Font = Enum.Font.GothamSemibold
+		btn.TextSize = 11
+		btn.AutoButtonColor = false
+		btn.Size = UDim2.new(0, 100, 0, 24)
+		btn.BackgroundColor3 = C.CARD
+		btn.TextColor3 = C.TEXT
+		btn.Text = getLabel()
+		btn.ClipsDescendants = false
+		btn.Parent = parent
+		corner(6, btn)
+		stroke(C.BORDER, 1, btn)
+		btn.MouseButton1Click:Connect(function()
+			onClick(btn)
+			btn.Text = getLabel()
+		end)
+		return btn
+	end
+
+	local filtersSection, _ = makeSection("FILTERS")
+	local secListParent = filtersSection
+
+	local boolOptions = {"True", "False", "None"}
+	local boolFilters = {
+		{label = "Verified", key = "filterVerified"},
+		{label = "Universal", key = "filterUniversal"},
+		{label = "Patched", key = "filterPatched"},
+		{label = "Key", key = "filterKey"},
+	}
+
+	for bi, bf in ipairs(boolFilters) do
+		local row = makeRow(filtersSection, bf.label, bi + 1)
+		local curKey = bf.key
+		local btnRef = {}
+
+		local btn = Instance.new("TextButton")
+		btn.Font = Enum.Font.GothamSemibold
+		btn.TextSize = 11
+		btn.AutoButtonColor = false
+		btn.Size = UDim2.new(0, 100, 0, 24)
+		btn.BackgroundColor3 = C.CARD
+		btn.TextColor3 = C.TEXT
+		btn.Text = tempSettings[curKey] or "None"
+		btn.ClipsDescendants = false
+		btn.ZIndex = 53
+		btn.Parent = row
+		corner(6, btn)
+		stroke(C.BORDER, 1, btn)
+		btnRef[1] = btn
+
+		local function getColorForVal(val)
+			if val == "True" then return C.TOGGLE_ON
+			elseif val == "False" then return C.DISLIKE
+			else return C.CARD end
+		end
+
+		btn.BackgroundColor3 = getColorForVal(tempSettings[curKey] or "None")
+
+		btn.MouseButton1Click:Connect(function()
+			makeCtxMenu(boolOptions, tempSettings[curKey] or "None", function(opt)
+				tempSettings[curKey] = opt
+				btn.Text = opt
+				btn.BackgroundColor3 = getColorForVal(opt)
+			end, btn)
+		end)
+	end
+
+	local stRow = makeRow(filtersSection, "Script Type", #boolFilters + 2)
+	local stOptions = {"Free", "Paid", "None"}
+	local stBtn = Instance.new("TextButton")
+	stBtn.Font = Enum.Font.GothamSemibold
+	stBtn.TextSize = 11
+	stBtn.AutoButtonColor = false
+	stBtn.Size = UDim2.new(0, 100, 0, 24)
+	stBtn.BackgroundColor3 = C.CARD
+	stBtn.TextColor3 = C.TEXT
+	stBtn.Text = tempSettings.filterScriptType or "Free"
+	stBtn.ZIndex = 53
+	stBtn.Parent = stRow
+	corner(6, stBtn)
+	stroke(C.BORDER, 1, stBtn)
+	stBtn.MouseButton1Click:Connect(function()
+		makeCtxMenu(stOptions, tempSettings.filterScriptType or "Free", function(opt)
+			tempSettings.filterScriptType = opt
+			stBtn.Text = opt
+		end, stBtn)
+	end)
+
+	local gameRowF = makeRow(filtersSection, "Game Name", #boolFilters + 3)
+	local gameInput = Instance.new("TextBox")
+	gameInput.PlaceholderText = "e.g. Blox Fruits"
+	gameInput.Text = tempSettings.filterGame or ""
+	gameInput.Font = Enum.Font.Gotham
+	gameInput.TextSize = 12
+	gameInput.TextColor3 = C.TEXT
+	gameInput.PlaceholderColor3 = C.TEXTDIM
+	gameInput.BackgroundColor3 = C.INPUT
+	gameInput.BorderSizePixel = 0
+	gameInput.Size = UDim2.new(0, 140, 0, 24)
+	gameInput.ClearTextOnFocus = false
+	gameInput.ZIndex = 53
+	gameInput.Parent = gameRowF
+	corner(6, gameInput)
+	stroke(C.INPUTB, 1, gameInput)
+	pad(0, 0, 6, 6, gameInput)
+	gameInput:GetPropertyChangedSignal("Text"):Connect(function() tempSettings.filterGame = gameInput.Text end)
+
+	local ownerRowF = makeRow(filtersSection, "Owner Name", #boolFilters + 4)
+	local ownerInput = Instance.new("TextBox")
+	ownerInput.PlaceholderText = "e.g. Username"
+	ownerInput.Text = tempSettings.filterOwner or ""
+	ownerInput.Font = Enum.Font.Gotham
+	ownerInput.TextSize = 12
+	ownerInput.TextColor3 = C.TEXT
+	ownerInput.PlaceholderColor3 = C.TEXTDIM
+	ownerInput.BackgroundColor3 = C.INPUT
+	ownerInput.BorderSizePixel = 0
+	ownerInput.Size = UDim2.new(0, 140, 0, 24)
+	ownerInput.ClearTextOnFocus = false
+	ownerInput.ZIndex = 53
+	ownerInput.Parent = ownerRowF
+	corner(6, ownerInput)
+	stroke(C.INPUTB, 1, ownerInput)
+	pad(0, 0, 6, 6, ownerInput)
+	ownerInput:GetPropertyChangedSignal("Text"):Connect(function() tempSettings.filterOwner = ownerInput.Text end)
+
+	local sortSection, _ = makeSection("SORT")
+
+	local sortByOptions = {"None", "Views", "Likes", "Dislikes", "Creation date", "Update date", "Match accuracy"}
+	local sortByRow = makeRow(sortSection, "Sort By", 2)
+	local sortByBtn = Instance.new("TextButton")
+	sortByBtn.Font = Enum.Font.GothamSemibold
+	sortByBtn.TextSize = 11
+	sortByBtn.AutoButtonColor = false
+	sortByBtn.Size = UDim2.new(0, 130, 0, 24)
+	sortByBtn.BackgroundColor3 = C.CARD
+	sortByBtn.TextColor3 = C.TEXT
+	sortByBtn.Text = tempSettings.sortBy or "None"
+	sortByBtn.ZIndex = 53
+	sortByBtn.Parent = sortByRow
+	corner(6, sortByBtn)
+	stroke(C.BORDER, 1, sortByBtn)
+	sortByBtn.MouseButton1Click:Connect(function()
+		makeCtxMenu(sortByOptions, tempSettings.sortBy or "None", function(opt)
+			tempSettings.sortBy = opt
+			sortByBtn.Text = opt
+		end, sortByBtn)
+	end)
+
+	local sortOrderOptions = {"None", "Ascending", "Descending"}
+	local sortOrderRow = makeRow(sortSection, "Sort Order", 3)
+	local sortOrderBtn = Instance.new("TextButton")
+	sortOrderBtn.Font = Enum.Font.GothamSemibold
+	sortOrderBtn.TextSize = 11
+	sortOrderBtn.AutoButtonColor = false
+	sortOrderBtn.Size = UDim2.new(0, 130, 0, 24)
+	sortOrderBtn.BackgroundColor3 = C.CARD
+	sortOrderBtn.TextColor3 = C.TEXT
+	sortOrderBtn.Text = tempSettings.sortOrder or "None"
+	sortOrderBtn.ZIndex = 53
+	sortOrderBtn.Parent = sortOrderRow
+	corner(6, sortOrderBtn)
+	stroke(C.BORDER, 1, sortOrderBtn)
+	sortOrderBtn.MouseButton1Click:Connect(function()
+		makeCtxMenu(sortOrderOptions, tempSettings.sortOrder or "None", function(opt)
+			tempSettings.sortOrder = opt
+			sortOrderBtn.Text = opt
+		end, sortOrderBtn)
+	end)
+
+	local otherSection, _ = makeSection("OTHER")
+
+	local strictRow = makeRow(otherSection, "Strict Search", 2)
+	local strictBtn = Instance.new("TextButton")
+	strictBtn.Font = Enum.Font.GothamSemibold
+	strictBtn.TextSize = 11
+	strictBtn.AutoButtonColor = false
+	strictBtn.Size = UDim2.new(0, 70, 0, 24)
+	strictBtn.BackgroundColor3 = tempSettings.strictSearch and C.TOGGLE_ON or C.TOGGLE_OFF
+	strictBtn.TextColor3 = Color3.new(1, 1, 1)
+	strictBtn.Text = tempSettings.strictSearch and "ON" or "OFF"
+	strictBtn.ZIndex = 53
+	strictBtn.Parent = strictRow
+	corner(6, strictBtn)
+	strictBtn.MouseButton1Click:Connect(function()
+		tempSettings.strictSearch = not tempSettings.strictSearch
+		strictBtn.Text = tempSettings.strictSearch and "ON" or "OFF"
+		TweenService:Create(strictBtn, TweenInfo.new(0.2), {
+			BackgroundColor3 = tempSettings.strictSearch and C.TOGGLE_ON or C.TOGGLE_OFF
+		}):Play()
+	end)
+
+	local myGameRow = makeRow(otherSection, "Current Game", 3)
+	local myGameBtn = makeButton("📍 Use My Game", C.ACCENT2, Color3.new(1, 1, 1), myGameRow)
+	myGameBtn.Size = UDim2.new(0, 130, 0, 24)
+	myGameBtn.TextSize = 11; myGameBtn.ZIndex = 53
+	myGameBtn.MouseButton1Click:Connect(function()
+		local placeName = game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name
+		if placeName then
+			tempSettings.filterGame = placeName
+			gameInput.Text = placeName
+		end
+	end)
+
+	local modActionBar = Instance.new("Frame")
+	modActionBar.Size = UDim2.new(1, 0, 0, 56)
+	modActionBar.Position = UDim2.new(0, 0, 1, -56)
+	modActionBar.BackgroundColor3 = C.MODAL_PANEL
+	modActionBar.BorderSizePixel = 0
+	modActionBar.ZIndex = 52
+	modActionBar.Parent = modFrame
+	corner(14, modActionBar)
+
+	local modActionTopFill = Instance.new("Frame")
+	modActionTopFill.Size = UDim2.new(1, 0, 0, 14)
+	modActionTopFill.Position = UDim2.new(0, 0, 0, 0)
+	modActionTopFill.BackgroundColor3 = C.MODAL_PANEL
+	modActionTopFill.BorderSizePixel = 0
+	modActionTopFill.ZIndex = 51
+	modActionTopFill.Parent = modActionBar
+
+	local modActionBorder = Instance.new("Frame")
+	modActionBorder.Size = UDim2.new(1, 0, 0, 1)
+	modActionBorder.Position = UDim2.new(0, 0, 0, 0)
+	modActionBorder.BackgroundColor3 = C.BORDER
+	modActionBorder.BorderSizePixel = 0
+	modActionBorder.ZIndex = 53
+	modActionBorder.Parent = modActionBar
+
+	local actionBtnRow = Instance.new("Frame")
+	actionBtnRow.Size = UDim2.new(1, -24, 0, 34)
+	actionBtnRow.Position = UDim2.new(0, 12, 0.5, -17)
+	actionBtnRow.BackgroundTransparency = 1
+	actionBtnRow.ZIndex = 53
+	actionBtnRow.Parent = modActionBar
+	local actionBtnList = Instance.new("UIListLayout")
+	actionBtnList.FillDirection = Enum.FillDirection.Horizontal
+	actionBtnList.Padding = UDim.new(0, 8)
+	actionBtnList.VerticalAlignment = Enum.VerticalAlignment.Center
+	actionBtnList.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	actionBtnList.Parent = actionBtnRow
+
+	local cancelBtn = makeButton("Cancel", C.CARD, C.TEXTSUB, actionBtnRow)
+	cancelBtn.Size = UDim2.new(0, 72, 0, 30)
+	cancelBtn.TextSize = 12; cancelBtn.ZIndex = 54
+	cancelBtn.MouseButton1Click:Connect(function()
+		closeCtxMenu()
+		overlay:Destroy()
+		advModal = nil
+	end)
+
+	local resetBtn = makeButton("Reset", C.DOWNLOAD, Color3.new(1, 1, 1), actionBtnRow)
+	resetBtn.Size = UDim2.new(0, 72, 0, 30)
+	resetBtn.TextSize = 12; resetBtn.ZIndex = 54
+	resetBtn.MouseButton1Click:Connect(function()
+		for k, v in pairs(DEFAULT_ADV) do tempSettings[k] = v end
+		for k, v in pairs(DEFAULT_ADV) do advSettings[k] = v end
+		saveAdvSettings()
+		closeCtxMenu()
+		overlay:Destroy()
+		advModal = nil
+		openAdvancedModal()
+	end)
+
+	local okBtn = makeButton("OK", C.ACCENT2, Color3.new(1, 1, 1), actionBtnRow)
+	okBtn.Size = UDim2.new(0, 72, 0, 30)
+	okBtn.TextSize = 12; okBtn.ZIndex = 54
+	okBtn.MouseButton1Click:Connect(function()
+		for k, v in pairs(tempSettings) do advSettings[k] = v end
+		saveAdvSettings()
+		closeCtxMenu()
+		overlay:Destroy()
+		advModal = nil
+		if currentMode == "trending" then loadTab("trending")
+		elseif currentMode == "recent" then loadTab("recent")
+		elseif currentMode == "search" and currentQuery ~= "" then
+			allScripts = {}
+			currentPage = 1
+			clearGrid()
+			startLoading()
+			isLoading = true
+			task.spawn(function()
+				local scripts, total = fetchSearch(currentQuery, 1)
+				allScripts = scripts or {}
+				currentTotalPages = total or 1
+				populateGrid(allScripts)
+				stopLoading()
+				isLoading = false
+			end)
+		end
+	end)
+
+	modFrame.Size = UDim2.new(0, 0, 0, 0)
+	modFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+	TweenService:Create(modFrame, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Size = UDim2.new(0, modW, 0, modH),
+		Position = UDim2.new(0.5, -modW/2, 0.5, -modH/2)
+	}):Play()
+end
+
+settingsBtn.MouseButton1Click:Connect(function()
+	openAdvancedModal()
+end)
+
+local miniButton = Instance.new("ImageButton")
+miniButton.Name = "MiniButton"
+miniButton.BackgroundColor3 = C.PANEL
+miniButton.Size = UDim2.new(0, 52, 0, 52)
+miniButton.Position = UDim2.new(0, 16, 0.82, 0)
+miniButton.Visible = false
+miniButton.ZIndex = 100
+miniButton.Image = ""
+miniButton.AutoButtonColor = false
+miniButton.Parent = gui
+corner(26, miniButton)
+stroke(C.BORDER, 1.5, miniButton)
+
+local miniFallLbl = Instance.new("TextLabel")
+miniFallLbl.Text = "📃"
+miniFallLbl.TextSize = 22
+miniFallLbl.Font = Enum.Font.GothamBold
+miniFallLbl.TextColor3 = C.TEXT
+miniFallLbl.BackgroundTransparency = 1
+miniFallLbl.Size = UDim2.new(1, 0, 1, 0)
+miniFallLbl.TextXAlignment = Enum.TextXAlignment.Center
+miniFallLbl.TextYAlignment = Enum.TextYAlignment.Center
+miniFallLbl.ZIndex = 101
+miniFallLbl.Parent = miniButton
+
+task.spawn(function()
+	local iconUrl = "https://img.icons8.com/?size=100&id=dJG4igclcx4H&format=png&color=000000"
+	local ok, iconData = pcall(function() return game:HttpGet(iconUrl) end)
+	if ok and iconData then
+		local iconPath = FOLDER_NAME.."/bloxsearch_icon.png"
+		local wOk = pcall(function() writefile(iconPath, iconData) end)
+		if wOk then
+			local aOk, assetId = pcall(function() return getcustomasset(iconPath) end)
+			if aOk and assetId and assetId ~= "" then
+				miniButton.Image = assetId
+				miniFallLbl.Visible = false
+			end
+		end
+	end
+end)
+
+makeDraggable(miniButton, miniButton)
+
+miniButton.MouseEnter:Connect(function()
+	TweenService:Create(miniButton, TweenInfo.new(0.15), {BackgroundColor3 = C.CARDH}):Play()
+end)
+miniButton.MouseLeave:Connect(function()
+	TweenService:Create(miniButton, TweenInfo.new(0.15), {BackgroundColor3 = C.PANEL}):Play()
+end)
+
+miniBtn.MouseButton1Click:Connect(function()
+	TweenService:Create(mainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.In), {
+		Size = UDim2.new(0, 0, 0, 0),
+		Position = UDim2.new(0.5, 0, 0.5, 0)
+	}):Play()
+	task.delay(0.22, function()
+		mainFrame.Visible = false
+		miniButton.Visible = true
+	end)
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+	TweenService:Create(mainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.In), {
+		Size = UDim2.new(0, 0, 0, 0),
+		Position = UDim2.new(0.5, 0, 0.5, 0)
+	}):Play()
+	task.delay(0.28, function() gui:Destroy() end)
+end)
+
+miniButton.MouseButton1Click:Connect(function()
+	mainFrame.Visible = true
+	mainFrame.Size = UDim2.new(0, 0, 0, 0)
+	mainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+	miniButton.Visible = false
+	TweenService:Create(mainFrame, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Size = UDim2.new(0, MAIN_W, 0, MAIN_H),
+		Position = UDim2.new(0.5, -MAIN_W/2, 0.5, -MAIN_H/2)
+	}):Play()
+end)
+
+mainFrame.Size = UDim2.new(0, 0, 0, 0)
+mainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+TweenService:Create(mainFrame, TweenInfo.new(0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+	Size = UDim2.new(0, MAIN_W, 0, MAIN_H),
+	Position = UDim2.new(0.5, -MAIN_W/2, 0.5, -MAIN_H/2)
+}):Play()
+
+updateTabs()
+loadTab("trending")
